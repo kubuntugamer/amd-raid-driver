@@ -86,6 +86,61 @@ The sections below are the dated implementation log — how each piece was built
 kept for forensics. Where an early "Not started" / "Next steps" note has since
 been implemented, it's marked.
 
+## 2026-12-03 — Three weeks of daily-driver logs: nothing creeping
+
+The box that boots from the 4-member firmware RAID 0 (root on `rcraid0p1`,
+ESP on `rcraid0p2`) has been audited against its own journal rather than
+against a test: **33 boots, 2026-11-14 → 2026-12-03**, 7.88 M journal lines,
+persistent `/var/log/journal`. The point was not to re-prove the data path but
+to look for the slow drifts a benchmark cannot see — a member quietly
+dropping, a geometry changing, a generation being rewritten, an error rate
+trending up. None of them are there. The honest summary of the period is
+**boringly stable**, and the measurements behind that word are:
+
+- **Identical assembly on every boot.** For the 20 most recent boots: same
+  build (`9.3.3.00291`, build `80e4ebc`), `devtype=0x1bf6 first=4 second=1`,
+  `chunk_idx=3`, `user_off=0x105000`, capacity `31,251,677,184` sectors
+  (15,259,608 MiB), `writes ENABLED`, all four members matched with
+  `my_pos` 0–3, and 4/4 `encoder reproduces the on-media RC_MetaData block
+  exactly`.
+- **The committed generation never moved.** Every boot reported the same
+  `len=3072 seq=2 ts=0xec61757144de7d9c` on all four members. Nothing in the
+  driver re-stamped or rewrote firmware metadata in three weeks; a silent
+  writer regression would have shown up here as a rising `seq`.
+- **Zero data-path faults.** No block-layer I/O errors, no controller resets,
+  no command timeouts or aborts, no hung tasks or RCU stalls, no PCIe/AER
+  events on the four member BDFs, no `degraded` / `needs-resync` state, no
+  resync activity, no partial assembly, and no hits on the driver's own
+  "rejected" / "failed SC/SCT" tripwires. Log volume per boot is flat at
+  110–112 lines, so no boot is more talkative than the last.
+- **No manual reloads.** The module came up from the initramfs every boot;
+  there is no `insmod`/`rmmod` of `rcraid` anywhere in the window, so daily
+  use is entirely the boot-time path.
+
+Two things that did appear, neither of them creep:
+
+- **13 XFS log replays on the root volume** (against 19 clean mounts), all
+  completed with no XFS error, corruption or shutdown line. These are
+  involuntary power losses, not driver faults: `/tmp` is a 15 GB `tmpfs`, so
+  unrelated processes filling it consume RAM and take the box down. The
+  journal keeps the tail of that (4 `oom-kill:` events, 20 `No space left on
+  device`), and the missing OOM records before the other replays are expected
+  because a hard power-off loses the journal tail.
+- **Four `rc_debugfs_irq_show` NULL derefs** on 2026-11-14, one per adapter,
+  from a single `cat adapter*/irq_state` sweep — the loop tested
+  `irq->queue_table[i]` while the base pointer is NULL on the NVMe path. Fixed
+  in `652e2a8` (guard the array, not the element). It was the only
+  driver-attributable crash in the window and it is a read-only debug path,
+  not I/O. The same sweep produced four partition warnings per boot from an
+  unanchored udev rule; that lives in `/etc`, not this tree.
+
+Read this for what it is: **a RAID 0 root that ran for three weeks without a
+driver-attributable error**. It is not coverage of RAID 1/10/5, not a
+firmware-metadata test, and not drive health — the driver exposes no SMART,
+temperature or wear data and the members are bound to `rcbottom`, so a
+degrading SSD would arrive as a surprise rather than as a trend in these
+logs. On a RAID 0 there is nothing to absorb it.
+
 ## 2026-11-14 — First bare-metal boot from the array
 
 The live-session install path now produces a machine that boots from
