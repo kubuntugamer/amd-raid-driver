@@ -1231,7 +1231,7 @@ Then `6 × 0x25BE` controller records: four `1022:b000` NVMe ports and two
 The walk ends with zero padding to a 512-byte boundary (`0xE00` total here).
 Reproduce it with `scripts/qemu-test/inspect-generation.py member*.meta.bin`.
 Neither writer question is still open, and the layout is no longer a gap
-either: `96ac32b` gave `rc_mb_records()` (/ `mkmeta.py`'s `build_records()`)
+either: `96ac32b` gave `rc_mb_records()` and `mkmeta.py`'s `build_records()`
 firmware's PD-LD-CTRL order — controller PD `0x1201`, one `0x1200` per member,
 the array LD, the raw-disk `0x1BF9`, then one `0x25BE` per member — and moved
 the LD elements to the vendor's `RC_MB_ALLOC_LBA` `0x100000` /
