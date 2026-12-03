@@ -81,7 +81,8 @@ scripts/qemu-test/run-qemu-raid-test.sh --kver "$KVER" --kernel ./vmlinuz --leve
    use 4-space indentation; normalize to kernel tabs in the file you touch, but
    don't reformat unrelated code.
 8. **clone-urls** — every `git clone` in tracked `*.md` / `*.sh` fetches this
-   repository (taken from `GITHUB_REPOSITORY`), not the upstream fork.
+   repository (taken from `GITHUB_REPOSITORY`) or the upstream it merges into
+   (`UPSTREAM_REPO` in the script), never an unrelated tree.
    `scripts/check-clone-urls.sh` runs it locally too.
 
 Use kernel-driver style: tabs, `/* */` comments, no C99 declarations after

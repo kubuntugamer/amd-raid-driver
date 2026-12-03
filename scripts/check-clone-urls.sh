@@ -8,9 +8,16 @@
 # neither this branch's installer nor the array-builder removal — the failure
 # looks like the docs being wrong about the driver, not the clone being stale.
 #
-# The expected repository is whatever this checkout IS: GitHub Actions reports
-# it in GITHUB_REPOSITORY, and locally it is `origin`.  A tarball checkout has
-# neither, and guessing there would make the gate pass vacuously, so it fails.
+# The expected repository is whatever this checkout IS — GitHub Actions reports
+# it in GITHUB_REPOSITORY, and locally it is `origin` — or its declared upstream
+# (UPSTREAM_REPO below).  Both are accepted on purpose: this work is developed on
+# a fork and merged into the upstream repository, so the install docs point at
+# whichever tree a merged reader clones from, and a push to the fork must not
+# fail because the docs name the merge target.  Any other repository fails: the
+# original defect was docs that cloned an unrelated tree.
+#
+# A tarball checkout has neither GITHUB_REPOSITORY nor origin, and guessing there
+# would make the gate pass vacuously, so it fails.
 #
 # Run locally:  scripts/check-clone-urls.sh [file ...]
 # With no arguments it checks every tracked *.md and *.sh.
@@ -27,6 +34,10 @@
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
+
+# The upstream repository this fork merges into.  Update it if the project
+# moves again; a fork declaring no upstream simply allows only itself.
+UPSTREAM_REPO="github.com/joeytroy/amd-raid-driver"
 
 PATH_EXCLUDE=(
     # Reference artifacts, not instructions we author (mirrors the whitespace gate).
@@ -59,6 +70,16 @@ else
         exit 1
     fi
     expected="$(normalize "$origin")"
+fi
+
+allowed=("$expected")
+upstream="$(normalize "https://${UPSTREAM_REPO}")"
+# Accept the canonical upstream only from a checkout of the same project under a
+# different owner — that is a fork of it.  Allowing it from any checkout would
+# let an unrelated tree pass by naming someone else's repository, which is the
+# defect this gate exists for.
+if [ "$upstream" != "$expected" ] && [ "${expected##*/}" = "${upstream##*/}" ]; then
+    allowed+=("$upstream")
 fi
 
 excluded() {
@@ -96,8 +117,15 @@ for f in "${files[@]}"; do
         [ -n "$url" ] || continue      # prose, or a URL held in a variable
         clones=$((clones + 1))
         got="$(normalize "$url")"
-        if [ "$got" != "$expected" ]; then
-            echo "::error file=$f,line=$lineno::clone URL '$url' is '$got', expected '$expected'"
+        match=0
+        for a in "${allowed[@]}"; do
+            if [ "$got" = "$a" ]; then
+                match=1
+                break
+            fi
+        done
+        if [ "$match" -eq 0 ]; then
+            echo "::error file=$f,line=$lineno::clone URL '$url' is '$got', expected one of: ${allowed[*]}"
             rc=1
         fi
     done < <(grep -n 'git clone' "$f" || true)
@@ -109,6 +137,6 @@ if [ "$clones" -eq 0 ]; then
 fi
 
 if [ "$rc" -eq 0 ]; then
-    echo "All $clones documented clone URL(s) in $checked file(s) point at $expected."
+    echo "All $clones documented clone URL(s) in $checked file(s) point at: ${allowed[*]}"
 fi
 exit "$rc"
