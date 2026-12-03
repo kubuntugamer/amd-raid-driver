@@ -1230,17 +1230,23 @@ Then `6 × 0x25BE` controller records: four `1022:b000` NVMe ports and two
 
 The walk ends with zero padding to a 512-byte boundary (`0xE00` total here).
 Reproduce it with `scripts/qemu-test/inspect-generation.py member*.meta.bin`.
-Neither writer question is still open, but a layout gap replaces them. The
-packet checksum needed no further corroboration: a persisted generation carries
-none, so the `Checksum` word in the rcadm-facing header is a runtime-view field
-only (above). What the encoders here do not emit is the `0x25BE` controller
-section firmware writes after the LDs, so a stamped generation is PD-then-LD
-and not firmware's PD-LD-CTRL order. That metadata parses clean and `rcadm`
-lists it, but no firmware has ever been asked whether it agrees — the rig has
-no firmware to disagree — and the writer's `alloc_off`/`user_off` of `0x6000`
-still differs from the vendor's `0x100000`/`0x105000` on the same disks. Both
-stay tracked as lab-writer limits in issue #15, alongside the fact that
-driver-side create/delete is not array lifecycle (issue #16).
+Neither writer question is still open, and the layout is no longer a gap
+either: `96ac32b` gave `rc_mb_records()` (/ `mkmeta.py`'s `build_records()`)
+firmware's PD-LD-CTRL order — controller PD `0x1201`, one `0x1200` per member,
+the array LD, the raw-disk `0x1BF9`, then one `0x25BE` per member — and moved
+the LD elements to the vendor's `RC_MB_ALLOC_LBA` `0x100000` /
+`RC_MB_USERDATA_LBA` `0x105000`. The packet checksum needed no corroboration
+at all: a persisted generation carries none, so the `Checksum` word in the
+rcadm-facing header is a runtime-view field only (above).
+
+What still differs is record *content*, not record presence — the CTRL section
+names only array members where firmware also listed the box's AHCI
+controllers, member PDs carry placeholder channel/port and a zero `Features`
+word, the raw-disk LD covers member 0 where the vendor's covered a non-member
+disk, and the generation timestamp is jiffies-derived with `seq` fixed at 1.
+No firmware has ever been asked whether it accepts any of it; the rig has no
+firmware to disagree. Tracked as lab-writer limits in issue #21, with the fact
+that driver-side create/delete is not array lifecycle in issue #16.
 
 ---
 
