@@ -187,9 +187,10 @@ For status of work already done, see [`STATUS.md`](STATUS.md).
       mirrored pairs. Reuses RAID0 stripe math + RAID1 mirror dispatch.
       *Landed 2026-10-02:* `rc_volume_dispatch_raid10()` plus the nested
       column mapping, per-pair degraded failover, pair-aware rebuild, and
-      boot-time degraded assembly.  **Not yet hardware-validated on
+      boot-time degraded assembly.        **Not yet hardware-validated on
       `1022:B000`** — [`VALIDATION_RAID10.md`](VALIDATION_RAID10.md) is the
-      gate before the README/STATUS rows may say "stable".
+      gate before the README/STATUS rows may say "stable", and that run is
+      deferred until a scratch array exists (the box's own array is live data).
 
 - [ ] **RAID5 / RAID6** — **read-only by default; full-row RAID 5 writes
       opt-in, 2026-11-13.** Parity math and the dedicated-parity layout map are
@@ -472,7 +473,7 @@ ORLM, COW, P2PDMA, io_uring, ZNS/FDP) are not on the daily-driver path at all.
 
 | Phase | Feature | Status (2026-11-14) | Enables |
 |---|---|---|---|
-| 0 | RAID 0 / 1 / 10 I/O + rebuild | ✅ RAID0 and RAID1 shipped and hardware-validated; RAID10 feature-complete, array-box run pending ([VALIDATION_RAID10.md](VALIDATION_RAID10.md)) | Production baseline |
+| 0 | RAID 0 / 1 / 10 I/O + rebuild | ✅ RAID0 and RAID1 shipped and hardware-validated; RAID10 feature-complete, array-box run deferred until a scratch array exists ([VALIDATION_RAID10.md](VALIDATION_RAID10.md)) | Production baseline |
 | 1 | RAID 5/6 I/O + rebuild | 🟡 Assembly + reads wired; RAID 5 writes opt-in and hardware-validated 2026-11-13, RAID 6 forced read-only; create/delete metadata is a lab-only writer (RAID 5 behind `parity_create=1`, no longer rig-exercised); first firmware 3-disk RAID 5 metadata parsed, assembled and read back 2026-11-08 (`0x1BF5`, N=3, `(N-1)` × user size); placement settled from the vendor core, corroboration pending (issue #6); Q generator now the vendor's EVENODD, uncalled (issue #10); RAID 5 degraded reads + manual parity rebuild hardware-validated 2026-11-13 | Inspect and read existing parity arrays |
 | 2 | Rig metadata fixtures for levels no firmware produced | ⏳ Planned — `scripts/qemu-test/mkmeta.py` writes RAID 0/1 for the QEMU rig only; this is test-fixture generation, not array lifecycle: real arrays are created in the UEFI RAIDXpert2 utility and no install path waits for it | QEMU scenarios at RAID10 and synthetic parity levels |
 | 3 | OCE (Online Capacity Expansion) | 🗺️ Roadmap — this driver | Add drives online, restripe, grow FS |
@@ -515,13 +516,22 @@ hardware-validated (2026-07-10, the dev box boots from the mirror) and
 what is actually left; several items are now verification and documentation
 rather than code.
 
+**Hardware validation is deferred, not queued.** The array box's array is a
+live RAID 0 holding the operator's data, so nothing that needs it re-created
+(items 2 and 3 below) can run in the foreseeable future. Those items are kept
+for the record; treat them as *deferred* and take the next PR from the
+code-only items instead. Nothing in the tree's claims softens because of this:
+the README/STATUS/runbook wording already states what has not been validated,
+and it stays accurate until someone with a scratch array runs it.
+
 1. **Rig metadata fixtures for RAID10/5/6** — `scripts/qemu-test/mkmeta.py`
    writes RAID 0/1 only, so the rig cannot boot a synthetic array at any other
    level. Implement the records (RAID10 first: `0x1BF6` + 2×2 is already proven
    by the X399 fixtures). This is fixture generation for the QEMU rig, not
    array lifecycle: no install path depends on it, because `install-livecd.sh`
    requires the array the UEFI RAIDXpert2 utility created (issue #16).
-2. **Corroborate the RAID5/6 on-disk placement** (issue #6) — the read-only
+2. **Corroborate the RAID5/6 on-disk placement** (issue #6) — *deferred: needs
+   a firmware- or vendor-created array, i.e. a scratch array.* The read-only
    parity path assembles and reads: a firmware-created 3-disk RAID 5 was
    parsed, assembled and read on 2026-11-08 (`0x1BF5`, N=3, `(N-1)` × user
    size). That array no longer exists, so there is currently no
@@ -537,9 +547,10 @@ rather than code.
    not corroboration. Only data written through RAIDXpert2/Windows can prove
    the firmware writes that map, so until such data is read back, trusting a
    vendor-written parity array rests on AMD's code rather than on observation.
-3. **RAID10 array-box run** — [`VALIDATION_RAID10.md`](VALIDATION_RAID10.md)'s
-   results table is empty and it is the only thing between a finished
-   feature and promoting it in README/STATUS. Note the scope limit recorded
+3. **RAID10 array-box run** — *deferred: needs a firmware-created RAID 10, i.e.
+   a scratch array.* [`VALIDATION_RAID10.md`](VALIDATION_RAID10.md)'s results
+   table is empty and it is the only thing between a finished feature and
+   promoting it in README/STATUS. Note the scope limit recorded
    in step 1 there: the adjacent-pair convention is corroborated for 2×2
    only, and a 6-member 3×2 would assemble on the same unverified
    assumption.

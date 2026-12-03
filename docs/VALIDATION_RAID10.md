@@ -10,6 +10,15 @@ Work top to bottom. Steps 1 and 2 are **destructive** — run them against a
 scratch array or a scratch partition (`/dev/rcraid0pN`), never against a disk
 holding anything you care about.
 
+**Status 2026-12-03 — deferred.** The array box's array is a live RAID 0 with
+real data on it, so it will not be re-created to obtain a firmware-written
+RAID 10, and the destructive half of this runbook is not scheduled. Do not ask
+for this run, or list it as the next step, to unblock a doc or issue: the
+README/STATUS wording already reports RAID 10 as unvalidated on firmware
+metadata and stays that way until someone runs this on a scratch array or spare
+members. The read-only checks (step 0, and step 1 option (a) on an existing
+array) remain free to run.
+
 ## Status 2026-11-13 — what has run, and what has not
 
 Two **driver-written** RAID 10 fixtures have exercised the data path on the
@@ -233,7 +242,7 @@ firmware-created array.
 | # | Check | Result | Notes |
 |---|---|---|---|
 | 0 | Trust gate | PASS (driver-stamped) | 4 members, `rcstamp --level raid10`, 256 KiB chunk; `RC_MetaData`/`RC_ConfigCommit` checksums re-verified in place on all four members (`verify-checksums.py`: 4/4 MATCH); **no** `UNTRUSTED` line; volume `optimal`, `live_mask 0xf`, capacity 15,625,935,872 sectors (8 TB). |
-| 1 | Pair convention | NOT RUN on this box | The adjacent convention rests on PlaidPiper's X399 cross-dump (2026-10-07) only. No firmware-created RAID 10 exists on this box, so the raw per-member compare could not be made. |
+| 1 | Pair convention | NOT RUN on this box — deferred | The adjacent convention rests on PlaidPiper's X399 cross-dump (2026-10-07) only. No firmware-created RAID 10 exists on this box, and creating one means destroying the live array; deferred until a scratch array is available. |
 | 2 | Write path | PASS | `test_write_path.sh` on the full volume: fragmented 512 B–4 K buffered writes + cache-dropped on-media CRC verify, stripe-unaligned 1 MiB direct writes + verify, `mkfs.ext4` + `e2fsck -fn` clean, dmesg tripwire clean (no `rejected` / `failed SC/SCT` / I/O error lines). |
 | 3 | Degraded + fatal boundary | PARTIAL | Fail one copy (`fail_member 0`) → `state=degraded`, `members` showed slot 0 failed, reads still served by the survivor. Fatal whole-pair boundary and the fast-fail check were not reached. |
 | 4 | Rebuild + concurrent writes | PARTIAL | Reset slot 0 → `needs-resync`; resync advanced to 43% of 7,812,967,936 sectors at ≈1.4 GB/s while a 64 MiB `O_DIRECT` write at logical 2 GiB completed during the rebuild. Completion to `optimal` and the partner-fail sourcing proof were **not** reached — the run was stopped, the module unloaded, member state discarded. |

@@ -38,11 +38,21 @@ scripts/qemu-test/run-qemu-raid-test.sh --kver "$KVER" --kernel ./vmlinuz --leve
 - `./build.sh` is the convenience wrapper: it cleans, locates kernel headers and
   builds with `-Wno-error`-style leniency. Use plain `make` when checking that a
   change is actually warning-clean.
-- Hardware testing on this box is expected and authorised: running `insmod`
-  and binding `1022:B000` members by hand is part of the workflow, not a
-  forbidden act. The QEMU rig stays the CI gate for the scenarios it covers,
-  but it is not a substitute for the array box, and hardware results take
-  precedence over rig results.
+- Hardware testing on this box is expected and authorised **when it is
+  non-destructive**: running `insmod` and binding `1022:B000` members by hand is
+  part of the workflow, not a forbidden act, and read-only runs
+  (`scripts/hw-test-array.sh`, `scripts/validate-raid5.sh`, `test_driver.sh`,
+  `test_write_path.sh --dry-run`) are always fair game. The QEMU rig stays the
+  CI gate for the scenarios it covers, but it is not a substitute for the array
+  box, and hardware results take precedence over rig results.
+- **The array box's array carries the operator's live data** — a RAID 0 holding
+  a multi-terabyte game library, in daily use. Destructive array-box work (an
+  LD create/delete, `fail_member`, the `--full`/`--yes` write torture, stamping
+  or zeroing member metadata) is **not** authorised by default. Do not propose
+  it as the next step and never ask the operator to break the array to unblock
+  a doc, issue or validation row: mark the item deferred instead. It runs only
+  when the operator explicitly asks for that specific run, and then only
+  against a scratch array or spare members, never the live volume.
 - Before binding, confirm the OS disk is not one of the `1022:B000` NVMe
   members (`lsblk`, `lspci -d 1022:b000`): that controller class shadows every
   NVMe in the box, so binding it can take the running root away.
@@ -105,7 +115,7 @@ The repo's automated review prompt enforces these; write code that passes it:
 | Level | State |
 |---|---|
 | RAID 0 / RAID 1 | Hardware-validated baseline, production-supported |
-| RAID 10 | Feature-complete; a 2×2 array stamped by this driver's lab writer was assembled and read on real hardware 2026-11-13, **but no firmware-created array-box run yet** (`docs/VALIDATION_RAID10.md` runbook exists; its results table is still empty) |
+| RAID 10 | Feature-complete; a 2×2 array stamped by this driver's lab writer was assembled and read on real hardware 2026-11-13, **but no firmware-created array-box run yet** (`docs/VALIDATION_RAID10.md` runbook exists; its results table is still empty, and the run is deferred until a scratch array exists) |
 | RAID 5 / RAID 6 | RAID 5: assemble/read, opt-in writes (`enable_writes=1 parity_writes=1`; full rows generate P, partial rows RMW under one lock), and **hardware-validated degraded reads + manual parity rebuild 2026-11-13**. One failed member leaves the volume `degraded` and read-only: reads reconstruct from P plus survivors, writes/discards are refused, and `START_RESYNC` rebuilds the member (64 MiB written, 64 MiB degraded readback, 85 MiB rebuild, optimal readback all passed on a 4-member 256 MiB driver-stamped array). No write-hole journal, no parity initialisation, no automatic rebuild, and state is in-memory only. RAID 6 writes/rebuild refused; read-only by default. DELETE removes parity LDs; RAID 5 CREATE behind `parity_create=1` (metadata only, erased members, lab use only — never firmware-managed members; issue #16). Layout settled against the vendor core, not yet corroborated on vendor-written data |
 
 - RAID 5 `DeviceType` is `0x1BF5`, RAID 6 is `0x1BFA`. Level comes from the LD
