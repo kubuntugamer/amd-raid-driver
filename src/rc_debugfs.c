@@ -206,6 +206,15 @@ static int rc_debugfs_irq_show(struct seq_file *m, void *v)
     seq_printf(m, "  Scratch Tail: %p\n\n", irq->scratch_tail);
 
     seq_printf(m, "Queue Table (devExt+0x6C0):\n");
+
+    /* The array is only ever populated on the AHCI-era device extension;
+     * the NVMe path leaves it NULL, and testing the element would dereference
+     * the NULL base.  Reading this file must not oops the kernel. */
+    if (!irq->queue_table) {
+        seq_printf(m, "  (none — not populated on the NVMe path)\n");
+        return 0;
+    }
+
     for (i = 0; i < RC_MAX_QUEUE_DESCRIPTORS; i++) {
         if (irq->queue_table[i]) {
             seq_printf(m, "  [%u]: %p\n", i, irq->queue_table[i]);
