@@ -326,10 +326,13 @@ rebuild) being the definition of the category. The items below are what
       *Touch points:* `rc_init()`/`rc_exit()` in `rc_main.c`,
       `src/patch_ioctl_bridge.c`, and `src/amd_raid_uapi.h`.
 
-- [ ] **`rcraidctl` / live control CLI** — the transport now exists, but no
-      CLI consumes it. Next step is a small tool over
-      `AMD_IOCTL_GET_STATUS`, `AMD_IOCTL_GET_HARDWARE_INVENTORY`, and
-      `AMD_IOCTL_FAIL_MEMBER`, with `START_RESYNC` limited to RAID 1/10.
+- [x] **`rcraidctl` / live control CLI — won't fix in this tree (2026-12-03).**
+      The transport exists (`/dev/amd_ctl0`); the CLI does not, and this end of
+      the project is done with it. It is genuinely out-of-tree work: the ioctls
+      (`AMD_IOCTL_GET_STATUS`, `AMD_IOCTL_GET_HARDWARE_INVENTORY`,
+      `AMD_IOCTL_FAIL_MEMBER`, `START_RESYNC`) and the sysfs attrs are the whole
+      interface, and nothing in this tree has to change for someone else to
+      write one. Recorded rather than left looking queued.
 
 - [x] **Array state observability — sysfs half** — status queryable by a
       tool, not dmesg: volume state (online/dead/resetting), per-member
@@ -339,10 +342,11 @@ rebuild) being the definition of the category. The items below are what
       `doorbell_state` / `pending_requests` / `reset` attrs. Machine-readable
       without log scraping, but only by polling.
 
-- [ ] **`rcraidctl` CLI** — a query/control front end over the sysfs attrs
-      above (and the ioctl bridge, once registered). Windows parity here is
-      RAIDXpert2. The attrs already carry everything such a tool needs; what
-      is missing is the tool, and a transport for the control half.
+- [x] **`rcraidctl` CLI — won't fix in this tree (2026-12-03).** Same reasoning
+      as the bullet above: the interface (sysfs attrs plus the registered ioctl
+      bridge) is complete and documented, so a front end is ordinary userspace
+      work that can be written and shipped separately. Windows parity here is
+      RAIDXpert2; this project's end of it stops at the interface.
 
 - [ ] **Event notification** — emit uevents on state transitions
       (member dead, auto-reset attempted/failed, volume offline) so
@@ -557,9 +561,10 @@ and it stays accurate until someone with a scratch array runs it.
 4. **SMART pass-through** — per-member health visibility (SMART log
    LID=0x02, temperature, wear). Small, isolated, no data-path risk, and
    currently the largest user-visible health gap.
-5. **Control bridge → uevents → `rcraidctl`** — the ioctl transport is now
-   registered and live; the remaining work is a CLI and uevents. uevents are
-   the cheap half of monitoring once state transitions are already tracked.
+5. **uevents** — the ioctl transport is registered and live; the remaining
+   monitoring work is `kobject_uevent()` on state transitions, which is cheap
+   once the transitions are already tracked. `rcraidctl` is won't-fix here (see
+   the management-plane section): the interface it would consume is complete.
 6. **Multi-volume support** (the BIOS can carry multiple arrays; the
    committed-generation parser already sees every LD record — the volume
    layer is what's single-instance), the **writes-enabled-by-default latch**,

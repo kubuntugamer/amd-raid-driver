@@ -52,7 +52,9 @@ scripts/qemu-test/run-qemu-raid-test.sh --kver "$KVER" --kernel ./vmlinuz --leve
   it as the next step and never ask the operator to break the array to unblock
   a doc, issue or validation row: mark the item deferred instead. It runs only
   when the operator explicitly asks for that specific run, and then only
-  against a scratch array or spare members, never the live volume.
+  against a scratch array or spare members, never the live volume. On this end
+  of the project the remaining hardware validation is **not scheduled at all**,
+  not merely postponed — the runbooks and issue #21 wait on outside hardware.
 - Before binding, confirm the OS disk is not one of the `1022:B000` NVMe
   members (`lsblk`, `lspci -d 1022:b000`): that controller class shadows every
   NVMe in the box, so binding it can take the running root away.
@@ -125,6 +127,12 @@ The repo's automated review prompt enforces these; write code that passes it:
 - **Prime directive: nothing from the experimental branch migrates to main.**
   OCE, ORLM, P2PDMA and io_uring are first-class roadmap items, not
   experimental imports.
+
+Validation results from other `1022:B000` hardware are welcome, and are now the
+only route by which the deferred rows (RAID 10 on firmware metadata, RAID 5
+against vendor-written bytes) get ticked: run the relevant
+`docs/VALIDATION_*.md` runbook on a scratch array and paste the output into an
+issue. The project's own box no longer runs them.
 
 ## Where the truth lives
 

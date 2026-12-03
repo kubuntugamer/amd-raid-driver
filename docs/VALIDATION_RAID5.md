@@ -372,10 +372,13 @@ data nor parity and is not a substitute for a vendor-written fixture.
 ## 4. Explicitly not testable yet
 
 - **Vendor-written bytes** — §3a needs an array created by RAIDXpert2 or the
-  vendor driver on members whose contents may be destroyed. Deferred: the array
-  box's own array is a live RAID 0 and will not be re-created for it (see the
-  operator rule in [`AGENTS.md`](../AGENTS.md)). The claim above is unchanged —
-  the map rests on AMD's code, not on observation.
+  vendor driver on members whose contents may be destroyed. Deferred on this
+  end: the development box's array is a live RAID 0 and will not be re-created
+  for it (see the operator rule in [`AGENTS.md`](../AGENTS.md)). This is the
+  row an outside run closes — if you have spare members, create the array in
+  RAIDXpert2, write a known pattern through Windows or the vendor driver, then
+  read it back here and paste both checksums into an issue. The claim above is
+  unchanged either way: the map rests on AMD's code, not on observation.
 - Discard remains refused. The write path is now hardware-validated for
   full-row, in-row, chunk-boundary and row-boundary writes, including the
   parity chunk on media, but not across a power cut and not against

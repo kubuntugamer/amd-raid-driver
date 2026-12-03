@@ -359,7 +359,10 @@ Full setup, troubleshooting, and the Secure-Boot / signing details are in
   `1022:B000` array-box run used metadata this driver wrote (2×2, 8 TB,
   2026-11-13); a firmware-created array has not been assembled yet,
   so don't put data you can't lose on it. See
-  [`VALIDATION_RAID10.md`](VALIDATION_RAID10.md). **RAID5/6** — a parity volume
+  [`VALIDATION_RAID10.md`](VALIDATION_RAID10.md). The run is **not scheduled on
+  this project's own hardware** (that array carries live data); the runbooks are
+  written so anyone with a spare `1022:B000` array can run them, and results
+  posted as an issue are welcome. **RAID5/6** — a parity volume
   is now identified from the LD `DeviceType`, assembles at the right capacity
   and serves reads, but it is **read-only by default**: partial-stripe
   read-modify-write and writes need the opt-in below. RAID 5 has an opt-in write path (`enable_writes=1 parity_writes=1`:

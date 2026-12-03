@@ -19,6 +19,11 @@ metadata and stays that way until someone runs this on a scratch array or spare
 members. The read-only checks (step 0, and step 1 option (a) on an existing
 array) remain free to run.
 
+If you have a `1022:B000` box, a spare array and the time, this runbook is
+written to be run by you: paste the full output of the steps you complete (and
+the `PAIRING = …` line from step 1) into an issue and the results table gets
+the rows. Nothing on this end is waiting to run it first.
+
 ## Status 2026-11-13 — what has run, and what has not
 
 Two **driver-written** RAID 10 fixtures have exercised the data path on the
