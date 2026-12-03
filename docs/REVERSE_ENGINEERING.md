@@ -1230,11 +1230,17 @@ Then `6 × 0x25BE` controller records: four `1022:b000` NVMe ports and two
 
 The walk ends with zero padding to a 512-byte boundary (`0xE00` total here).
 Reproduce it with `scripts/qemu-test/inspect-generation.py member*.meta.bin`.
-The encoders in this tree do not yet emit the PD or CTRL sections.
-
-Still unestablished: which range the 16 KiB config packet's own checksum
-covers, and the 128-byte `RC_PhysicalDeviceOnDisk` member stamp — neither
-record appears in these dumps.
+Neither writer question is still open, but a layout gap replaces them. The
+packet checksum needed no further corroboration: a persisted generation carries
+none, so the `Checksum` word in the rcadm-facing header is a runtime-view field
+only (above). What the encoders here do not emit is the `0x25BE` controller
+section firmware writes after the LDs, so a stamped generation is PD-then-LD
+and not firmware's PD-LD-CTRL order. That metadata parses clean and `rcadm`
+lists it, but no firmware has ever been asked whether it agrees — the rig has
+no firmware to disagree — and the writer's `alloc_off`/`user_off` of `0x6000`
+still differs from the vendor's `0x100000`/`0x105000` on the same disks. Both
+stay tracked as lab-writer limits in issue #15, alongside the fact that
+driver-side create/delete is not array lifecycle (issue #16).
 
 ---
 
