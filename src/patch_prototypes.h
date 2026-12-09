@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /**
  * ==============================================================================
  * UNIFIED PROTOTYPES FOR ASYNC WORKER, PARITY MATH CORES, AND NESTED GEOMETRY
@@ -140,7 +141,7 @@ int rc_volume_request_resync(void);
  * rc_volume_get_inventory() publishes; the driver resolves them itself. */
 int rc_volume_create_array_indexed(u32 level, const u32 *indices,
 				   u32 count, u32 size_mb);
-int rc_volume_delete_array(void);
+int rc_volume_delete_array(const u64 *ids, u32 nr_ids);
 
 int rc_amd_init_ioctl_bridge(void);
 void rc_amd_exit_ioctl_bridge(void);

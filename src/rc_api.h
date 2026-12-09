@@ -72,7 +72,7 @@ struct rc_api_snapshot {
 int  rc_api_snapshot_get(struct rc_api_snapshot *out);
 
 /* Persist a DELETE and tear the volume down (rc_nvme.c). */
-int  rc_volume_delete_array(void);
+int  rc_volume_delete_array(const u64 *ids, u32 nr_ids);
 
 /* Stamp a new array on the selected members, in the order given (rc_nvme.c).
  * device_ids == NULL means "every bound member"; requested_id is the

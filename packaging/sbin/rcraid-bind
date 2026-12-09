@@ -8,11 +8,19 @@
 # appears, and by test_driver.sh / the installers for a manual bind.
 #
 # Before touching anything this verifies that the device really is an array
-# member, by reading the RAIDCore generation header firmware writes to LBA
-# 0x5000.  AMD's chipset exposes EVERY downstream NVMe behind 1022:b000, so
-# on a single-vendor box (all drives the same OEM) the subsystem_vendor value
+# member: the RAIDCore metadata block firmware writes to LBA 0x5000 AND a
+# COMMITTED config generation that names this disk as a member of a volume.
+# AMD's chipset exposes EVERY downstream NVMe behind 1022:b000, so on a
+# single-vendor box (all drives the same OEM) the subsystem_vendor value
 # cannot separate members from the drive carrying /.  The metadata can: it is
 # written on members and nowhere else.  See issue #8.
+#
+# The magic alone is not membership — spare disks and members of a deleted
+# array keep their metadata block, so a former member reused as the OS disk
+# still reads as "RAIDCore" at 0x5000.  In the initramfs nothing is mounted
+# yet, so no mount guard can save that disk; the committed LD is what
+# separates "member of the array we boot from" from "disk that once was in
+# an array".
 #
 # The check is a plain read of one sector, so it cannot disturb the device.
 # Binding is what disturbs it: rc_nvme_init_controller() resets the controller
@@ -35,9 +43,8 @@ say() { echo "rcraid-bind: $*" >&2; }
 #
 # Layout (docs/REVERSE_ENGINEERING.md, scripts/qemu-test/mkmeta.py): LBA 0x5000
 # holds an 8-byte checksum followed by the ASCII magic "RAIDCore".  Read the
-# magic only — validating the checksum here would duplicate the parser that
-# runs in the driver after bind, and this exists purely to decide whether
-# binding is safe at all.
+# magic only; the membership question is answered by is_committed_member()
+# below, which reads the geometry the driver itself will parse.
 # ---------------------------------------------------------------------------
 has_raidcore_metadata() {
     _dev="$1"
@@ -53,6 +60,123 @@ has_raidcore_metadata() {
 
     # hex for "RAIDCore"
     [ "$_magic" = "52414944436f7265" ]
+}
+
+# Little-endian field readers over a 512-byte sector image.
+#   md_hex   FILE OFFSET COUNT -> lowercase hex, empty when the read is short
+#   md_le32  FILE OFFSET       -> decimal, non-zero exit when the read is short
+md_hex() {
+    od -An -v -tx1 -j "$2" -N "$3" "$1" 2>/dev/null | tr -d ' \n'
+}
+
+md_le32() {
+    # shellcheck disable=SC2046  # the four positional args ARE the bytes read
+    set -- $(od -An -v -tu1 -j "$2" -N 4 "$1" 2>/dev/null)
+    [ $# -eq 4 ] || return 1
+    echo $(( $1 | ($2 << 8) | ($3 << 16) | ($4 << 24) ))
+}
+
+# Is this disk named by the COMMITTED config generation as a volume member?
+#
+#   metadata +0x10  DeviceID (8 bytes)
+#   metadata +0x18  ConfigCommit LBA (u64; the low 32 bits are read — the
+#                   metadata area is nowhere near 2^32 sectors)
+#   commit   +0x08  active generation LBA (u32)
+#   commit   +0x0C  active generation length in bytes (u32)
+#   commit   +0x10  generation timestamp (8 bytes), which the generation's
+#                   own header repeats at +0x00 (the two-phase commit link)
+#   gen      +0x200 records: PD (0x25BC, 0x80 bytes), LD (0x25BD, PacketSize
+#                   at +0x90), CTRL (0x25BE, 0x88 bytes); the LD's
+#                   LogicalElement array (offset +0x04, 64-byte entries)
+#                   holds every member's DeviceID at +0x00
+#
+# A raw-disk LD (Devices < 2) is skipped: firmware publishes one per disk and
+# matching it would make every initialised disk look like a member.  Anything
+# that does not parse is refused, not assumed: the cost of a wrong "yes" here
+# is resetting the controller under the running root.
+# ---------------------------------------------------------------------------
+is_committed_member() {
+    _dev="$1"
+    _tmp="${TMPDIR:-/tmp}/rcraid-bind.$$"
+    _rc=1
+
+    if ! dd if="$_dev" of="$_tmp" bs=512 skip=20480 count=1 2>/dev/null; then
+        say "$_dev: cannot read the metadata block — not binding"
+        rm -f "$_tmp"
+        return 1
+    fi
+    _devid="$(md_hex "$_tmp" 16 8)"
+    _commit="$(md_le32 "$_tmp" 24)" || {
+        say "$_dev: metadata block is truncated — not binding"
+        rm -f "$_tmp"
+        return 1
+    }
+
+    if ! dd if="$_dev" of="$_tmp" bs=512 skip="$_commit" count=1 2>/dev/null; then
+        say "$_dev: cannot read the config commit — not binding"
+        rm -f "$_tmp"
+        return 1
+    fi
+    _gen_lba="$(md_le32 "$_tmp" 8)" || _gen_lba=0
+    _gen_len="$(md_le32 "$_tmp" 12)" || _gen_len=0
+    _gen_ts="$(md_hex "$_tmp" 16 8)"
+
+    if [ "$_gen_lba" -le 0 ] || [ "$_gen_len" -le 0 ] ||
+       [ $((_gen_len % 512)) -ne 0 ]; then
+        say "$_dev: no committed config generation (gen @$_gen_lba, $_gen_len bytes) — not binding"
+        rm -f "$_tmp"
+        return 1
+    fi
+    _sectors=$((_gen_len / 512))
+    if [ "$_sectors" -gt 64 ]; then
+        say "$_dev: config generation is $_gen_len bytes, beyond what this check parses — not binding"
+        rm -f "$_tmp"
+        return 1
+    fi
+
+    if ! dd if="$_dev" of="$_tmp" bs=512 skip="$_gen_lba" count="$_sectors" 2>/dev/null; then
+        say "$_dev: cannot read the config generation — not binding"
+        rm -f "$_tmp"
+        return 1
+    fi
+    if [ "$(md_hex "$_tmp" 0 8)" != "$_gen_ts" ]; then
+        say "$_dev: generation header timestamp does not match the commit — not binding"
+        rm -f "$_tmp"
+        return 1
+    fi
+
+    _off=512					# RC_MB_GEN_HEADER
+    _limit=$((_sectors * 512 - 288))		# keep +0x90 reads in range
+    while [ "$_off" -lt "$_limit" ]; do
+        case "$(md_le32 "$_tmp" "$_off")" in
+        9660) _off=$((_off + 128)) ;;		# 0x25BC RC_PhysicalDevice
+        9662) _off=$((_off + 136)) ;;		# 0x25BE RC_ControllerDevice
+        9661)						# 0x25BD RC_LogicalDevice
+            _devices="$(md_le32 "$_tmp" $((_off + 104)))" || break
+            _elem="$(md_le32 "$_tmp" $((_off + 4)))" || break
+            _pkt="$(md_le32 "$_tmp" $((_off + 144)))" || break
+            if [ "$_devices" -ge 2 ] && [ "$_devices" -le 16 ]; then
+                _j=0
+                while [ "$_j" -lt "$_devices" ]; do
+                    if [ "$(md_hex "$_tmp" $((_off + _elem + _j * 64)) 8)" = "$_devid" ]; then
+                        _rc=0
+                        break
+                    fi
+                    _j=$((_j + 1))
+                done
+                [ "$_rc" -eq 0 ] && break
+            fi
+            [ "$_pkt" -ge 304 ] || break
+            _off=$((_off + _pkt))
+            ;;
+        *) break ;;				# end of records / unknown tag
+        esac
+    done
+
+    [ "$_rc" -eq 0 ] ||
+        say "$_dev: committed generation has no volume LogicalDevice naming this disk — not binding"
+    rm -f "$_tmp"
+    return "$_rc"
 }
 
 # PCI address of a namespace, e.g. nvme1n1 -> 0000:03:00.0
@@ -79,6 +203,16 @@ disk_is_mounted() {
     done < /proc/mounts
     return 1
 }
+
+# ---------------------------------------------------------------------------
+# Library mode
+#
+# With RCRAID_BIND_LIB=1 this file only defines the helpers: the metadata
+# readers are exercised against synthetic images without touching a device.
+# ---------------------------------------------------------------------------
+if [ "${RCRAID_BIND_LIB:-0}" = 1 ]; then
+    return 0 2>/dev/null || exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # Argument handling
@@ -141,6 +275,10 @@ fi
 
 if ! has_raidcore_metadata "$dev"; then
     say "$dev carries no RAIDCore metadata at LBA 0x5000 — not an array member, leaving it alone"
+    exit 0
+fi
+
+if ! is_committed_member "$dev"; then
     exit 0
 fi
 

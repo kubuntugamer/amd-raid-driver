@@ -751,9 +751,20 @@ static long rc_api_config_write(struct sg_io_hdr *hdr, u64 lba, u32 bytes,
 		rc_printk(RC_ERROR,
 			  "/dev/rc_api: CREATE failed (%d)\n", rc);
 		break;
-	case RC_CW_DELETE:
+	case RC_CW_DELETE: {
+		u64 del_ids[RC_API_PD_MAX];
+		u32 k, n = min_t(u32, req.u.delete.nr_device, RC_API_PD_MAX);
+
+		for (k = 0; k < n; k++)
+			del_ids[k] = rc_api_get_le64(req.u.delete.device_id[k]);
 		rc_api_log_delete(&req);
-		rc = rc_volume_delete_array();
+		if (!req.u.delete.all && !n) {
+			rc_printk(RC_ERROR,
+				  "/dev/rc_api: DELETE names no device and does not ask for all — refusing\n");
+			break;
+		}
+		rc = rc_volume_delete_array(req.u.delete.all ? NULL : del_ids,
+					    req.u.delete.all ? 0 : n);
 		if (!rc) {
 			rc_printk(RC_NOTE,
 				  "/dev/rc_api: DELETE persisted on every member; volume torn down\n");
@@ -764,6 +775,7 @@ static long rc_api_config_write(struct sg_io_hdr *hdr, u64 lba, u32 bytes,
 			  "/dev/rc_api: DELETE failed (%d) — the array may be partially deleted; see the kernel log for the members already rewritten\n",
 			  rc);
 		break;
+	}
 	case RC_CW_TRANSFORM:
 		rc_api_log_transform(&req);
 		break;

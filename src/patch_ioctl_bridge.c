@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /**
  * ==============================================================================
  * UPSTREAM PATCH VECTOR: HIGHPOINT-STYLE IOCTL MANAGEMENT CONTROLLER LAYER
@@ -61,7 +62,9 @@ static long amd_raid_ioctl_multiplexer(struct file *file, unsigned int cmd,
 				 sizeof(status_mask)))
 			return -EFAULT;
 
-		pr_info("rcraid_ctl: live status mask 0x%08x\n", status_mask);
+		/* /dev/amd_ctl0 is world-readable, so this must not be a pr_info:
+		 * any local user could fill the kernel log by polling status. */
+		pr_debug("rcraid_ctl: live status mask 0x%08x\n", status_mask);
 		return 0;
 	}
 
@@ -154,7 +157,9 @@ static long amd_raid_ioctl_multiplexer(struct file *file, unsigned int cmd,
 		if (req.array_id != 0)
 			return -ENOENT;
 
-		ret = rc_volume_delete_array();
+		/* This interface carries no device list, so the volume named by
+		 * the currently assembled array is the target. */
+		ret = rc_volume_delete_array(NULL, 0);
 		if (ret)
 			pr_err("rcraid_ctl: delete array %u failed: %d\n",
 			       req.array_id, ret);

@@ -86,6 +86,57 @@ The sections below are the dated implementation log — how each piece was built
 kept for forensics. Where an early "Not started" / "Next steps" note has since
 been implemented, it's marked.
 
+## 2026-12-08 — Second upstream review: eight correctness fixes
+
+joeytroy's second pass over PR #70 (2026-12-03) reported eight important
+issues and two minor ones. All ten are fixed here; the two data-path findings
+are the ones that matter.
+
+**RAID 5 lost data in two ways.** A member that recovered from a controller
+reset was put back `LIVE` (only RAID 1/10 were parked `NEEDS_RESYNC`), so a
+stale member served reads and `START_RESYNC` then returned `-ENOENT`; it is
+now parked and handed to the rebuild scheduler like the mirror levels. And
+`rc_volume_finish_status` only degraded mirrored levels, so a member that
+errored during a full-row write stayed live while that row's P no longer
+matched D; RAID 5/6 member errors now mark the member failed before the
+request fails.
+
+**Full-stripe RAID 5 writes no longer fail on fragmented pages.** The direct
+fan-out built PRPs from the request's own pages and returned `EIO` when they
+were not expressible (sub-page buffered writeback, XFS log recovery). Those
+requests now take the read-modify-write path, which already handles them, and
+`REQ_FUA` is honoured with an explicit flush because RMW issues plain NVMe
+WRITEs.
+
+**DELETE is crash-safe and refuses live volumes.** The edited generation is
+written to a *different* ring slot and only then does the commit move to it,
+so a power cut in between leaves the old generation and the old commit intact
+(previously the active slot was rewritten in place, leaving neither the old
+array nor a clean deletion readable). `DELETE` now returns `-EBUSY` when the
+volume has openers — `rcadm -D` on the box booted from the array used to reach
+`del_gendisk()` on the mounted root — and refuses when the request names no
+member of the assembled array.
+
+**Bind gate, untrusted geometry, minors.** `rcraid-bind` now requires a
+committed config generation that names the disk as a *volume* member, not just
+the `RAIDCore` magic: spares and members of deleted arrays keep their
+metadata block, and in the initramfs a former member reused as the OS disk
+would otherwise have its controller reset. `rc_volume_geometry_untrust_reason`
+is cleared in teardown (RAID 6 → DELETE → CREATE RAID 0 came up read-only
+until a reload) and rebuilds refuse to run while it is set. Four files gained
+SPDX line 1, the stray `#include` inside a comment is gone, and
+`GET_STATUS` logs at `pr_debug` so an unprivileged caller cannot fill the
+kernel log.
+
+Verification: `make` warning-clean on 7.3.0-15; `test-async`,
+`test-cfgwrite` and `test-metabuild` pass; the new bind gate was exercised
+against `mkmeta.py` images (3-member RAID 0, RAID 1 pair, unstamped image, and
+a member with its DeviceID altered) and accepts exactly the members, skipping
+both the raw-disk LD and the decoy generation. The QEMU rig was not run
+locally — it is the CI gate for these paths — and the RAID 5 changes want the
+`raid5-parity-write` scenario plus a hardware pass before they are called
+validated.
+
 ## 2026-12-03 — Three weeks of daily-driver logs: nothing creeping
 
 The box that boots from the 4-member firmware RAID 0 (root on `rcraid0p1`,

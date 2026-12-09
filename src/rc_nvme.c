@@ -28,7 +28,6 @@
  *   4. Program AQA / ASQ / ACQ.
  *   5. Set CC (4 KiB pages, NVM cmd set, IOSQES=6, IOCQES=4, EN=1).
  *   6. Poll CSTS until RDY = 1 (or CFS = 1, or CAP.TO * 500 ms elapses).
-#include "patch_prototypes.h"
  *
  * No commands are submitted from here. Once the controller is ready the
  * higher layers can issue Identify / Set Features / I/O queue creation.
@@ -728,6 +727,20 @@ static blk_status_t rc_volume_finish_status(struct request *req)
 
 	if (!READ_ONCE(pdu->sc_sct))
 		return BLK_STS_OK;
+
+	/* Parity levels have no second copy to hide a member error behind:
+	 * a member that failed part of a row leaves P (and RAID 6's Q)
+	 * disagreeing with D on that row, so the member has to go failed
+	 * NOW.  Leaving it live kept the array "optimal" while reads and
+	 * later rebuilds consumed the stale row (2026-12-03 review).
+	 * RAID 0 is left alone: it has no rebuild path and already fails
+	 * the whole request. */
+	if ((rc_volume_raid_level == RC_LDT_RAID5 ||
+	     rc_volume_raid_level == RC_LDT_RAID6) && mask && errs) {
+		for_each_set_bit(i, &errs, RC_VOLUME_MAX_MEMBERS)
+			rc_volume_member_mark_failed(i);
+		return BLK_STS_IOERR;
+	}
 
 	if ((rc_volume_raid_level != RC_LDT_RAID1 &&
 	     rc_volume_raid_level != RC_LDT_RAID10) || !mask || !errs)
@@ -4356,6 +4369,31 @@ static bool rc_volume_parity_full_row(sector_t pos, u32 nr_sectors)
 	return row && nr_sectors == row && !(pos % row);
 }
 
+/* Can this request's pages be handed to NVMe as PRPs at all?  Building the
+ * per-member PRP lists needs every page run after the first to start on a page
+ * boundary and every run but the last to be a whole number of pages.  Requests
+ * that break that shape — fragmented buffered writeback, XFS log recovery —
+ * take the read-modify-write path instead of failing with EIO, which is what
+ * the direct full-row fan-out did (2026-12-03 review).  Deliberately
+ * conservative: an expressible request that merely looks fragmented here takes
+ * the slower, already-tested RMW path, never a wrong one. */
+static bool rc_volume_request_prp_aligned(struct request *req)
+{
+	struct req_iterator iter;
+	struct bio_vec bv, prev;
+	bool first = true;
+
+	memset(&prev, 0, sizeof(prev));
+	rq_for_each_segment(bv, req, iter) {
+		if (!first && (bv.bv_offset ||
+			       (prev.bv_len & (PAGE_SIZE - 1))))
+			return false;
+		prev = bv;
+		first = false;
+	}
+	return true;
+}
+
 /* Synchronous chunk I/O for the read-modify-write path, out of the
  * member's coherent chunk buffer.  The SQE is built here rather than via
  * rc_nvme_read_lba/write_lba because those cap a transfer at two pages;
@@ -6420,7 +6458,8 @@ static blk_status_t rc_volume_queue_rq(struct blk_mq_hw_ctx *hctx,
 	if ((rc_volume_raid_level == RC_LDT_RAID5 ||
 	     rc_volume_raid_level == RC_LDT_RAID6) && op != REQ_OP_READ) {
 		if (op == REQ_OP_WRITE &&
-		    rc_volume_parity_full_row(pos, nr_sectors)) {
+		    rc_volume_parity_full_row(pos, nr_sectors) &&
+		    rc_volume_request_prp_aligned(req)) {
 			st = rc_volume_dispatch_parity_write(hctx, req, pdu,
 							     pos, nr_sectors);
 			if (st == BLK_STS_RESOURCE ||
@@ -6436,11 +6475,23 @@ static blk_status_t rc_volume_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 		if (op == REQ_OP_WRITE && rc_volume_parity_writes &&
 		    rc_volume_parity_write_ready()) {
-			/* Partial row: read the row, overlay this request,
+			/* Partial row, and any full row whose pages cannot be
+			 * expressed as PRPs: read the row, overlay this request,
 			 * regenerate P, rewrite the touched chunks + parity.
-			 * Blocking, so the tagset is BLK_MQ_F_BLOCKING for
-			 * this mode. */
+			 * Blocking, so the tagset is BLK_MQ_F_BLOCKING for this
+			 * mode. */
 			st = rc_volume_parity_rmw_write(req, pos, nr_sectors);
+			/* RMW issues plain NVMe WRITEs, which carry no FUA
+			 * bit; flush the members instead of silently dropping
+			 * the durability the request asked for. */
+			if (st == BLK_STS_OK && (req->cmd_flags & REQ_FUA)) {
+				int mi;
+
+				for (mi = 0; mi < rc_volume_member_count; mi++)
+					if (rc_volume_members[mi] &&
+					    !READ_ONCE(rc_volume_members[mi]->ctx.nvme.dead))
+						rc_nvme_flush(rc_volume_members[mi]);
+			}
 			blk_mq_start_request(req);
 			blk_mq_end_request(req, st);
 			return BLK_STS_OK;
@@ -7137,17 +7188,55 @@ static void rc_volume_free_member_dma(int slot, struct device *dev)
  * be rewritten before the volume is torn down.  Returns 0 only when each
  * member's rewrite was written, flushed and read back.
  */
-int rc_volume_delete_array(void)
+int rc_volume_delete_array(const u64 *ids, u32 nr_ids)
 {
 	int i, ret = 0, rewritten = 0;
 	u32 members;
+	bool matched = (!ids || !nr_ids);
 
 	mutex_lock(&rc_volume_lock);
 	if (!rc_volume_disk) {
 		ret = -ENODEV;
 		goto out_unlock;
 	}
+
+	/* Never tear down a volume something has open.  `rcadm -D` on the box
+	 * booted from the array otherwise reached del_gendisk() on the mounted
+	 * root, which unmounts the running system out from under itself
+	 * (2026-12-03 review).  disk_openers() counts each open partition once,
+	 * which answers the only question asked here: is anything using it. */
+	if (disk_openers(rc_volume_disk)) {
+		rc_printk(RC_ERROR,
+			  "rc_volume_delete_array: %s has %u opener(s) — refusing to delete a volume in use\n",
+			  rc_volume_disk->disk_name,
+			  disk_openers(rc_volume_disk));
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
 	members = (u32)rc_volume_member_count;
+
+	/* The request names the devices it means to delete.  Refuse unless at
+	 * least one of them is a member of THIS assembled array: the previous
+	 * code deleted whatever happened to be assembled, so a DELETE aimed at
+	 * one array could persist over another one's members. */
+	for (i = 0; ids && nr_ids && i < rc_volume_member_count; i++) {
+		u32 k;
+
+		if (!rc_volume_members[i])
+			continue;
+		for (k = 0; k < nr_ids; k++)
+			if (rc_volume_members[i]->ctx.nvme.md_device_id ==
+			    ids[k])
+				matched = true;
+	}
+	if (!matched) {
+		rc_printk(RC_ERROR,
+			  "rc_volume_delete_array: none of the %u device(s) this request names is a member of the assembled array — refusing\n",
+			  nr_ids);
+		ret = -ENODEV;
+		goto out_unlock;
+	}
 
 	for (i = 0; i < rc_volume_member_count; i++) {
 		struct rc_adapter *a = rc_volume_members[i];
@@ -7155,8 +7244,8 @@ int rc_volume_delete_array(void)
 		struct device *dev;
 		u8 *gen, *commit, *probe;
 		dma_addr_t gen_dma, commit_dma, probe_dma;
-		u64 gen_lba, gen_ts, new_ts;
-		u32 gen_bytes, seq, off, pkt;
+		u64 gen_lba, alt_lba, gen_ts, new_ts;
+		u32 gen_bytes, gen_sectors, seq, off, pkt;
 		bool removed = false;
 		int rc;
 
@@ -7264,8 +7353,36 @@ int rc_volume_delete_array(void)
 
 		new_ts = gen_ts + 1;
 		rc_mb_put64(gen + RC_MB_GEN_TS, new_ts);
-		rc = rc_nvme_write_lba(a, gen_lba,
-				      (u16)(gen_bytes / 512u - 1), gen_dma);
+
+		/*
+		 * Two-phase commit ACROSS slots.  The edited generation goes to a
+		 * DIFFERENT slot from the one the commit currently names, so a
+		 * power cut before the commit lands leaves both the old generation
+		 * and the old commit intact and the array reads back exactly as
+		 * before.  Rewriting the committed slot in place left neither the
+		 * old array nor a clean "deleted" state readable when that write
+		 * was torn (2026-12-03 review).
+		 */
+		gen_sectors = gen_bytes / 512u;
+		alt_lba = gen_lba + gen_sectors;
+		if (alt_lba + gen_sectors >
+		    nvme->md_config_ring_lba + nvme->md_stripe_sectors) {
+			/* Wrap to the head of the ring, unless the committed
+			 * generation already lives there: a one-slot ring has no
+			 * second slot, and editing in place is the failure this
+			 * exists to avoid. */
+			alt_lba = nvme->md_config_ring_lba;
+			if (alt_lba == gen_lba) {
+				rc_printk(RC_ERROR,
+					  "rc_volume_delete_array: %s config ring holds a single generation slot — refusing to overwrite the committed generation in place\n",
+					  pci_name(a->pdev));
+				ret = -EOPNOTSUPP;
+				goto free_bufs;
+			}
+		}
+
+		rc = rc_nvme_write_lba(a, alt_lba, (u16)(gen_sectors - 1),
+				      gen_dma);
 		if (!rc)
 			rc = rc_nvme_flush(a);
 		if (rc) {
@@ -7276,7 +7393,7 @@ int rc_volume_delete_array(void)
 			goto free_bufs;
 		}
 
-		rc_mb_commit_block(commit, (u32)gen_lba, gen_bytes, new_ts,
+		rc_mb_commit_block(commit, (u32)alt_lba, gen_bytes, new_ts,
 				   seq + 1);
 		rc = rc_nvme_write_lba(a, nvme->md_config_commit_lba, 0,
 				      commit_dma);
@@ -7305,7 +7422,7 @@ int rc_volume_delete_array(void)
 			rc = -EIO;
 		}
 		if (!rc)
-			rc = rc_nvme_read_lba(a, gen_lba, 0, probe_dma);
+			rc = rc_nvme_read_lba(a, alt_lba, 0, probe_dma);
 		if (!rc && get_unaligned_le64(probe) != new_ts) {
 			rc_printk(RC_ERROR,
 				  "rc_volume_delete_array: %s generation readback ts 0x%016llx != 0x%016llx\n",
@@ -7324,8 +7441,9 @@ int rc_volume_delete_array(void)
 
 		rewritten++;
 		rc_printk(RC_NOTE,
-			  "rc_volume_delete_array: %s array LD removed, generation @0x%llx re-committed ts=0x%016llx seq=%u\n",
+			  "rc_volume_delete_array: %s array LD removed, generation @0x%llx (was 0x%llx) re-committed ts=0x%016llx seq=%u\n",
 			  pci_name(a->pdev),
+			  (unsigned long long)alt_lba,
 			  (unsigned long long)gen_lba,
 			  (unsigned long long)new_ts, seq + 1);
 free_bufs:
@@ -8678,8 +8796,12 @@ static void rc_volume_rebuild_fn(struct work_struct *w)
 
 	rc_volume_resync_reap_locked();
 
+	/* An untrusted geometry means the layout fields a rebuild derives
+	 * offsets from are not known to be right; refuse rather than write a
+	 * member at addresses taken from them.  request_resync() reports the
+	 * reason to the operator. */
 	if (rc_volume_tearing_down || rc_volume_resync_thread ||
-	    !rc_volume_disk ||
+	    !rc_volume_disk || rc_volume_geometry_untrust_reason ||
 	    (get_disk_ro(rc_volume_disk) &&
 	     rc_volume_raid_level != RC_LDT_RAID5))
 		goto out;
@@ -8842,6 +8964,11 @@ void rc_volume_teardown(void)
 	rc_volume_stripe_sectors = 0;
 	rc_volume_raid10_cols = 0;
 	rc_volume_parity_pool_free();
+	/* Drop the previous array's distrust: the flag is re-derived from
+	 * whichever metadata assembles next.  Left set, RAID 6 -> DELETE ->
+	 * CREATE RAID 0 came up read-only and refused degraded assembly
+	 * until the module was reloaded (2026-12-03 review). */
+	rc_volume_geometry_untrust_reason = NULL;
 	/* Re-open resyncs: this path also runs for a mid-runtime last-member
 	 * removal, and a later re-probe must be able to rebuild. */
 	rc_volume_tearing_down = false;
@@ -9242,6 +9369,14 @@ int rc_volume_request_resync(void)
 	raid5 = (rc_volume_raid_level == RC_LDT_RAID5);
 	if (!rc_volume_disk) {
 		ret = -ENODEV;
+	} else if (rc_volume_geometry_untrust_reason) {
+		/* RAID 5 rebuilds were the hole here: the read-only gate below
+		 * exempts them, and the offsets they write at come from the
+		 * very layout fields that were judged untrustworthy. */
+		rc_printk(RC_WARN,
+			  "rc_volume_request_resync: refusing to rebuild — geometry is UNTRUSTED: %s\n",
+			  rc_volume_geometry_untrust_reason);
+		ret = -EROFS;
 	} else if (rc_volume_raid_level != RC_LDT_RAID1 &&
 		   rc_volume_raid_level != RC_LDT_RAID10 && !raid5) {
 		ret = -EOPNOTSUPP;
@@ -9810,6 +9945,12 @@ int rc_nvme_reset_controller(struct rc_adapter *adapter)
 	 * copy), so it stays out of read AND write dispatch until the copy
 	 * lands.
 	 *
+	 * RAID 5 joins them for the same reason: a member that was FAILED
+	 * while writes were refused is not automatically current, and the
+	 * resync engine is what re-derives it from P plus the survivors.
+	 * Putting it back LIVE served a half-rebuilt member's stale chunks
+	 * as if they were data (2026-12-03 review).
+	 *
 	 * RAID0 is the opposite: with any member down the volume failed
 	 * EVERY request (no partial writes possible), so nothing diverged —
 	 * restore LIVE and the volume resumes, which is the pre-degraded-
@@ -9828,7 +9969,8 @@ int rc_nvme_reset_controller(struct rc_adapter *adapter)
 		    rc_volume_members[slot] == adapter &&
 		    READ_ONCE(rc_volume_member_state[slot]) == RC_MEMBER_FAILED) {
 			if (rc_volume_raid_level == RC_LDT_RAID1 ||
-			    rc_volume_raid_level == RC_LDT_RAID10) {
+			    rc_volume_raid_level == RC_LDT_RAID10 ||
+			    rc_volume_raid_level == RC_LDT_RAID5) {
 				rc_volume_member_set_state(slot,
 						RC_MEMBER_NEEDS_RESYNC);
 				rc_printk(RC_WARN,

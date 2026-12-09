@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /**
  * ==============================================================================
  * USERSpace TEST HARNESS: RAID 5/6 Parity Math Verification
