@@ -74,17 +74,16 @@ For status of work already done, see [`STATUS.md`](STATUS.md).
       `/dev/rcraid0` to the live distro's OS installer, then configures
       the freshly-installed target to boot off the array.  No ISO
       injection, no hosting required — works from any stock Debian /
-      Ubuntu / Fedora live CD.
+      Ubuntu / Kubuntu live CD (apt based; Fedora is not supported).
       *Touch points:* new `install-livecd.sh`.
       *Resolved:* two-phase script — phase 1 builds + loads rcraid in
-      the live session so the installer (Ubiquity / Calamares /
-      Anaconda / debian-installer) sees `/dev/rcraid0` as an ordinary
+      the live session so       the installer (Ubiquity / Calamares / debian-installer) sees `/dev/rcraid0` as an ordinary
       disk; phase 2 (after user finishes the OS install) chroots into
       the new rootfs and runs the equivalent of `install-dkms.sh`
       against the target's kernel.  Mirrors DesktopECHO's
       `raidxpert2-install` UX with our clean-room stack.
 
-- [ ] **Module signing for Secure Boot** — `insmod` fails with
+- [x] **Module signing for Secure Boot** — `insmod` fails with
       "Key was rejected by service" when SB is enabled. Ship signing
       scripts (or document MOK enrollment); for distro builds, sign
       with the kernel's ephemeral key.
@@ -96,6 +95,12 @@ For status of work already done, see [`STATUS.md`](STATUS.md).
       left is documentation (MOK enrollment walkthrough in INSTALL.md,
       including the `mokutil --import` reboot dance) and the manual-build
       path (`build.sh` output is unsigned).
+      *Resolved:* `install-dkms.sh` and `install-livecd.sh` create or reuse a
+      MOK key, point DKMS at it, sign, and verify what DKMS installed;
+      `install-livecd.sh` queues the target system's enrolment for its first
+      boot. `README.md` Phase 3 and `docs/INSTALL.md` ("Secure Boot") cover
+      MOK enrolment and manual signing. `build.sh` output stays unsigned and
+      the docs say so.
 
 - [ ] **Writes enabled by default (with safety latch)** —
       `enable_writes=1` opt-in is a packaging nightmare. Default to
@@ -245,9 +250,12 @@ For status of work already done, see [`STATUS.md`](STATUS.md).
 
 ## ✨ Polish — for upstream submission / distribution
 
-- [ ] **User-facing INSTALL.md** — current INSTALL is fine for devs
+- [x] **User-facing INSTALL.md** — current INSTALL is fine for devs
       but assumes you can read kernel logs. Need a "if you can't
       boot after enabling Secure Boot, here's what to do" guide.
+      *Resolved:* `docs/INSTALL.md` covers BIOS/RAID mode setup, the
+      Secure Boot/MOK steps, the live-USB flow, the kernel ≥ 6.15 build
+      failure, and the initramfs verification tool.
 
 - [ ] **Distro packaging** — `.deb` (DKMS-source), `.rpm` (akmods),
       AUR pkgbuild. CI artifacts so users don't have to build.

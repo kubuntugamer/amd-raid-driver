@@ -203,13 +203,13 @@ in two phases around the normal OS installer — you don't reboot until the
 very end. Full walkthrough:
 
 **1. Boot the live USB and enter the live desktop.**
-Flash a stock Ubuntu / Kubuntu / Debian / Fedora ISO, boot it, and choose
+Flash a stock Ubuntu / Kubuntu / Debian ISO, boot it, and choose
 **Try** (the live session) — *not* Install yet. Connect to the network.
 
 **2. Build and load the driver.**
 
 ```sh
-sudo apt install -y git          # or: sudo dnf install -y git
+sudo apt install -y git
 git clone https://github.com/joeytroy/amd-raid-driver.git
 cd amd-raid-driver
 sudo ./install-livecd.sh
