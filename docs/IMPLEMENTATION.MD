@@ -226,10 +226,6 @@ For status of work already done, see [`STATUS.md`](STATUS.md).
       initialisation, automatic rebuild, a firmware-created
       parity array, and vendor-written corroboration (issues #6 and #3).
 
-- [ ] **Multi-volume support** — BIOS can create multiple arrays
-      on the same members. We hardcode one `/dev/rcraid0`. Refactor
-      `rc_volume_registry` to be a list, create one gendisk per LD.
-
 - [x] **Replace / rebuild a failed drive** — moot for RAID0; needed
       for RAID1/5/10. Background rebuild kthread, progress in
       debugfs.
@@ -282,7 +278,7 @@ For status of work already done, see [`STATUS.md`](STATUS.md).
 What separates a daily-driver release from something a company could
 deploy and support. Several checklist items above are enterprise table
 stakes too — **RAID1/10**, **hot-plug / drive-failure handling**,
-**rebuild**, **SMART pass-through**, **multi-volume**, and **kernel test
+**rebuild**, **SMART pass-through**, and **kernel test
 suite integration** — the redundancy trio (RAID1 + failure handling +
 rebuild) being the definition of the category. The items below are what
 *isn't* tracked anywhere else.
@@ -565,12 +561,9 @@ and it stays accurate until someone with a scratch array runs it.
    monitoring work is `kobject_uevent()` on state transitions, which is cheap
    once the transitions are already tracked. `rcraidctl` is won't-fix here (see
    the management-plane section): the interface it would consume is complete.
-6. **Multi-volume support** (the BIOS can carry multiple arrays; the
-   committed-generation parser already sees every LD record — the volume
-   layer is what's single-instance), the **writes-enabled-by-default latch**,
-   the **signing script** (docs already cover MOK enrollment), then the
-   remaining enterprise doc items (support matrix, runbook, durability
-   statement) alongside.
+6. The **writes-enabled-by-default latch**, the **signing script** (docs
+   already cover MOK enrollment), then the remaining enterprise doc items
+   (support matrix, runbook, durability statement) alongside.
 7. **Kernel test suite integration** — blktests/xfstests in CI so the
    failure-handling and rebuild work above stays regression-backed. The QEMU
    rig covers assembly and the degraded paths, but nothing exercises the

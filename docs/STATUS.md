@@ -73,7 +73,7 @@ forced read-only — but that array no longer exists, so it cannot be re-read;
 the QEMU rig re-verified parity assembly on 2026-11-13 with a 4-member
 synthetic fixture, but that fixture comes from our own encoder, not
 vendor-written media),
-hot-plug/rebuild, SMART pass-through, multi-volume. There is no supported
+hot-plug/rebuild, SMART pass-through. There is no supported
 Linux-side array create or delete path: lifecycle belongs to the **UEFI
 RAIDXpert2** utility and the driver assembles what firmware wrote. The lab
 metadata writer behind `AMD_IOCTL_CREATE_ARRAY`/`AMD_IOCTL_DELETE_ARRAY`
@@ -1287,9 +1287,7 @@ priority:
    RAID0/1 are hardware-validated; what remains for RAID10 is the array-box run
    and sign-off in [`VALIDATION_RAID10.md`](VALIDATION_RAID10.md), then promoting
    the row in `README.md` and here.
-3. **Multi-volume support** — one gendisk per LD instead of a single
-   `/dev/rcraid0`.
-4. **SATA RAID (AHCI) path** — the `1022:7905 / 43BD / 7916 / 7917` IDs are
+3. **SATA RAID (AHCI) path** — the `1022:7905 / 43BD / 7916 / 7917` IDs are
    deliberately absent from MODULE_DEVICE_TABLE, because claiming a device
    with no code path strands it; add them back together with the AHCI
    bring-up, implemented fresh from `rcbottom.sys` (not the old deleted
