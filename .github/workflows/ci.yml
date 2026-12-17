@@ -290,7 +290,22 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y shellcheck
       - name: Lint all repo shell scripts
         run: |
-          mapfile -t scripts < <(git ls-files '*.sh')
+          # Every tracked file with a shell shebang, not only *.sh: the udev
+          # helper (packaging/sbin/rcraid-bind) and the initramfs hook have no
+          # .sh suffix, and those are the scripts that can brick a boot.
+          mapfile -t scripts < <(
+            git ls-files | while IFS= read -r f; do
+              [ -f "$f" ] || continue
+              IFS= read -r first < "$f" || continue
+              case "$first" in
+                '#!/bin/sh'*|'#!/bin/bash'*|'#!/usr/bin/env sh'*|'#!/usr/bin/env bash'*|'#! /bin/sh'*|'#! /bin/bash'*) echo "$f" ;;
+              esac
+            done
+          )
+          if [ "${#scripts[@]}" -eq 0 ]; then
+            echo "::error::no shell scripts found — the shellcheck gate would pass vacuously"
+            exit 1
+          fi
           echo "Checking ${#scripts[@]} scripts:"
           printf '  %s\n' "${scripts[@]}"
           shellcheck --severity=warning "${scripts[@]}"
