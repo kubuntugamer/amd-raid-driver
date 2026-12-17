@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * api-read-test.c — QEMU-rig helper for the /dev/rc_api read surface.
  *
