@@ -180,11 +180,14 @@ FW_MEMBERS="${FW_MEMBERS# }"
 # hand the OS installer, so stop here, before a single disk is touched.
 if [ -z "$FW_MEMBERS" ]; then
     cat >&2 <<'EOF'
-ERROR: no array found — no NVMe disk carries RAIDCore metadata (LBA 0x5000).
+ERROR: no array found — no NVMe disk passed the committed-member check
+(RAIDCore metadata at LBA 0x5000 plus a committed config generation naming
+the disk as a volume member).  The reason for each rejected disk is printed
+above.
 
-Create the array in the UEFI RAIDXpert2 utility first, save and exit, then boot
-this live session again and re-run this script.  Nothing on the disks was
-changed by this run.
+If the array exists, create or repair it in the UEFI RAIDXpert2 utility, save
+and exit, then boot this live session again and re-run this script.  Nothing
+on the disks was changed by this run.
 EOF
     exit 1
 fi
@@ -203,12 +206,17 @@ echo "----------------------------------------------------------------------"
 
 echo "📝 Step 1: Using the firmware's RAIDCore records — nothing written to the disks."
 
-MEMBER_BDFS=""
+# Check every selected member before touching any controller: a refusal on a
+# later disk must not leave earlier disks detached from nvme.
 for disk in $SELECTED_DRIVES; do
     if disk_is_mounted "$disk"; then
         echo "❌ /dev/$disk is mounted — refusing to bind a disk that is in use." >&2
         exit 1
     fi
+done
+
+MEMBER_BDFS=""
+for disk in $SELECTED_DRIVES; do
     if [ -e "/sys/block/$disk/device" ]; then
         # /sys/block/nvme0n1/device resolves to the NVMe controller
         # (.../0000:03:00.0/nvme/nvme0), so its basename is "nvme0" and not
