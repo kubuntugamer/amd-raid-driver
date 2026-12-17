@@ -26,7 +26,10 @@ depends() {
 }
 
 installkernel() {
-    instmods rcraid
+    # hostonly='' forces the module in even when it is not loaded on the
+    # build host (the usual case: the array driver is not loaded when an
+    # initramfs is rebuilt).
+    hostonly='' instmods rcraid
 }
 
 install() {

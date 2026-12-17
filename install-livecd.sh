@@ -51,6 +51,35 @@ unload_rcraid() {
     return 1
 }
 
+# Use the same membership gate as rcraid-bind: the RAIDCore magic alone
+# accepts a spare disk or one left over from a deleted array, so the committed
+# config generation must also name the disk.  The gate lives in one file so
+# the installer and the helper cannot drift apart.
+BIND_SCRIPT="$SRC_DIR/packaging/sbin/rcraid-bind"
+[ -r "$BIND_SCRIPT" ] || {
+    echo "ERROR: $BIND_SCRIPT is missing; cannot verify array members." >&2
+    exit 1
+}
+is_array_member() {
+    (
+        set +e
+        # shellcheck disable=SC1090  # resolves to packaging/sbin/rcraid-bind
+        RCRAID_BIND_LIB=1 . "$BIND_SCRIPT"
+        has_raidcore_metadata "$1" && is_committed_member "$1"
+    )
+}
+
+# Any namespace of this disk currently mounted?
+disk_is_mounted() {
+    _disk="$1"
+    while read -r _src _rest; do
+        case "$_src" in
+            /dev/"$_disk"|/dev/"$_disk"p*) return 0 ;;
+        esac
+    done < /proc/mounts
+    return 1
+}
+
 # Secure Boot has to be off for the live session, and that is a property of
 # where this script runs rather than an oversight: the live kernel refuses
 # unsigned out-of-tree modules, and the only key that could sign this
@@ -100,6 +129,15 @@ make -C "$SRC_DIR" clean all
 # That is exactly how a re-run used to skip the unload and then see no disks.
 if grep -q '^rcraid' /proc/modules; then
     echo "♻️  Unloading the rcraid instance left by an earlier run..."
+    # Never detach a mounted volume: unbinding its members under a mounted
+    # filesystem takes that filesystem down, and the root may be on the array.
+    for _part in /dev/rcraid0 /dev/rcraid0p*; do
+        [ -b "$_part" ] || continue
+        if [ -n "$(findmnt -nro TARGET --source "$_part" 2>/dev/null || true)" ]; then
+            echo "❌ $_part is mounted — unmount it before re-running. Nothing was changed." >&2
+            exit 1
+        fi
+    done
     for link in /sys/bus/pci/drivers/rcbottom/*; do
         [ -e "$link" ] || continue
         bdf=$(basename "$link")
@@ -127,12 +165,9 @@ echo "🔍 Step 3: Looking for an array the firmware already created..."
 # rcraid-bind gates on.  Detect exactly those disks: they become the members,
 # and nothing is written to them.  The array has to come from the firmware —
 # there is no disk/level menu here and no install-time create path.
-RC_MAGIC="52414944436f7265"   # "RAIDCore" at +0x08 of the LBA 0x5000 sector
 FW_MEMBERS=""
 for disk in $(lsblk -dno NAME,TYPE | awk '$2 == "disk" && $1 ~ /^nvme/ { print $1 }'); do
-    magic="$(dd if="/dev/$disk" bs=512 skip=$((0x5000)) count=1 status=none 2>/dev/null \
-             | tail -c +9 | head -c 8 | od -An -tx1 -v | tr -d ' \n')"
-    if [ "$magic" = "$RC_MAGIC" ]; then
+    if is_array_member "/dev/$disk"; then
         FW_MEMBERS="$FW_MEMBERS $disk"
     fi
 done
@@ -170,6 +205,10 @@ echo "📝 Step 1: Using the firmware's RAIDCore records — nothing written to 
 
 MEMBER_BDFS=""
 for disk in $SELECTED_DRIVES; do
+    if disk_is_mounted "$disk"; then
+        echo "❌ /dev/$disk is mounted — refusing to bind a disk that is in use." >&2
+        exit 1
+    fi
     if [ -e "/sys/block/$disk/device" ]; then
         # /sys/block/nvme0n1/device resolves to the NVMe controller
         # (.../0000:03:00.0/nvme/nvme0), so its basename is "nvme0" and not
