@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * parity-write-test.c — QEMU-rig helper for the RAID 5 write path.
  *

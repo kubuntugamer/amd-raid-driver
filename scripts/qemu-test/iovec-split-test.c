@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * iovec-split-test.c — QEMU-rig helper for the PRP-expressibility hole
  * (issue #20).
