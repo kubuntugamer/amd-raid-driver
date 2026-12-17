@@ -1,9 +1,11 @@
 # Claude (Sonnet) automated PR review.
 #
-# Runs on every PR opened or updated by the repo owner or collaborators.
-# Fork PRs and external contributors are deliberately excluded: this is a
-# public repo, and the job spends Anthropic API credits — the
-# author_association guard keeps drive-by PRs from triggering it.
+# Runs on every PR opened or updated by the repo owner or collaborators
+# in the upstream repository. Fork PRs and external contributors are
+# deliberately excluded: this is a public repo, and the job spends
+# Anthropic API credits — the author_association guard keeps drive-by PRs
+# from triggering it. Fork repositories skip the job because the Claude
+# GitHub App is installed only on the upstream repository.
 # Uses `pull_request` (not pull_request_target) so no elevated token or
 # secrets are exposed to untrusted code.
 #
@@ -29,9 +31,11 @@ on:
 jobs:
   review:
     if: |
-      github.event.pull_request.author_association == 'OWNER' ||
-      github.event.pull_request.author_association == 'COLLABORATOR' ||
-      github.event.pull_request.author_association == 'MEMBER'
+      github.repository == 'joeytroy/amd-raid-driver' && (
+        github.event.pull_request.author_association == 'OWNER' ||
+        github.event.pull_request.author_association == 'COLLABORATOR' ||
+        github.event.pull_request.author_association == 'MEMBER'
+      )
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
