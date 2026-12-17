@@ -149,6 +149,27 @@ jobs:
           echo "Driver sources are warning-clean (ignoring kernel-disabled -Wunused-parameter)."
 
   # ---------------------------------------------------------------------------
+  # Userspace tests: no kernel headers and no hardware.  They cover the async
+  # completion engine (plain + ASan/UBSan/LSan + TSan), the RC_CfgWrite
+  # decoder, the metadata encoder parity against mkmeta.py, and the RAID 5/6
+  # parity math.
+  # ---------------------------------------------------------------------------
+  userspace-tests:
+    name: userspace tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run userspace harnesses
+        run: |
+          set -euo pipefail
+          make test-async
+          make test-async-asan
+          make test-async-tsan
+          make test-cfgwrite
+          make test-parity
+          make test-metabuild
+
+  # ---------------------------------------------------------------------------
   # Functional test: boot the module in QEMU against synthetic member disks
   # (scripts/qemu-test/).  The metadata images include a stale decoy config
   # generation with the OPPOSITE RAID level and the same member DeviceIDs —

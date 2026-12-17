@@ -68,9 +68,16 @@ clean:
 	@rm -f *.o *.ko *.mod.c *.mod *.symvers *.order .*.cmd
 	@rm -f src/*.o src/.*.cmd
 	@rm -rf .tmp_versions
-	@rm -rf $(ASYNC_TEST_BIN) $(dir $(ASYNC_TEST_BIN))
-	@rm -rf $(CFGWRITE_TEST_BIN) $(dir $(CFGWRITE_TEST_BIN))
-	@rm -rf $(METABUILD_TEST_BIN) $(dir $(METABUILD_TEST_BIN))
+	@rm -f $(ASYNC_TEST_BIN) $(ASYNC_TEST_BIN)-asan $(ASYNC_TEST_BIN)-tsan
+	@rm -rf $(ASYNC_SHIM_DIR)
+	@rmdir $(dir $(ASYNC_TEST_BIN)) 2>/dev/null || true
+	@rm -f $(CFGWRITE_TEST_BIN)
+	@rmdir $(dir $(CFGWRITE_TEST_BIN)) 2>/dev/null || true
+	@rm -f $(METABUILD_TEST_BIN) $(STAMP_TOOL_BIN)
+	@rm -rf $(METABUILD_TEST_OUT)
+	@rmdir $(dir $(METABUILD_TEST_BIN)) 2>/dev/null || true
+	@rm -f $(PARITY_TEST_BIN)
+	@rmdir $(dir $(PARITY_TEST_BIN)) 2>/dev/null || true
 	@echo "Clean completed"
 
 # Lenient build target: extra warnings suppressed via KCFLAGS (the
@@ -207,6 +214,26 @@ $(METABUILD_TEST_BIN): $(METABUILD_TEST_DEPS)
 	$(CC) -O1 -g -Wall -Wextra -Werror -o $(METABUILD_TEST_BIN) \
 		$(METABUILD_TEST_SRC) -Isrc
 
+# ------------------------------------------------------------------------------
+# Userspace parity-math harness (RAID 5/6).
+#
+# src/test_parity_userspace.c includes src/raid6_evenodd.h directly, the same
+# file src/patch_parity_math.c compiles, so the RAID 5 XOR and RAID 6 EVENODD
+# paths are checked without kernel headers or hardware.
+# ------------------------------------------------------------------------------
+PARITY_TEST_BIN ?= $(CURDIR)/.parity-test/parity_test
+PARITY_TEST_SRC := src/test_parity_userspace.c
+PARITY_TEST_DEPS := $(PARITY_TEST_SRC) src/raid6_evenodd.h
+
+test-parity: $(PARITY_TEST_BIN)
+	@$(PARITY_TEST_BIN)
+
+$(PARITY_TEST_BIN): $(PARITY_TEST_DEPS)
+	@mkdir -p $(dir $(PARITY_TEST_BIN))
+	@echo "Building parity math harness (userspace, no kernel headers)..."
+	$(CC) -O2 -std=c11 -g -Wall -Wextra -Werror -o $(PARITY_TEST_BIN) \
+		$(PARITY_TEST_SRC) -Isrc
+
 # Help target
 help:
 	@echo "AMD RAID Driver for Linux"
@@ -219,8 +246,9 @@ help:
 	@echo "  test-async-tsan - Same, under ThreadSanitizer"
 	@echo "  test-cfgwrite   - Build and run the RC_CfgWrite decoder harness (userspace)"
 	@echo "  test-metabuild  - Diff the metadata encoder against mkmeta.py (userspace)"
+	@echo "  test-parity     - Build and run the RAID 5/6 parity math harness (userspace)"
 	@echo "  stamp-tool      - Build the image-set stamping tool (userspace)"
 	@echo "  help            - Show this help"
 
 .PHONY: all clean install help test-async test-async-asan test-async-tsan \
-	test-cfgwrite test-metabuild stamp-tool
+	test-cfgwrite test-metabuild test-parity stamp-tool
