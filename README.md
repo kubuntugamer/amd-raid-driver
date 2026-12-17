@@ -1,7 +1,7 @@
 # ⚡ rcraid (AMD RAIDXpert2 NVMe Array Driver)
 
 [![License: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-blue.svg)](https://opensource.org/license/gpl-2-0)
-![Kernel: Linux 7.0+](https://img.shields.io/badge/Kernel-Linux%207.0%2B-orange.svg)
+![Kernel: Linux ≥ 6.15](https://img.shields.io/badge/Kernel-Linux%20%E2%89%A5%206.15-orange.svg)
 ![DKMS: out-of-tree](https://img.shields.io/badge/DKMS-out--of--tree-informational.svg)
 
 Your motherboard's AMD RAIDXpert2 NVMe storage arrays become a native, standard block device node right at **/dev/rcraid0**. Partition it, format it, and **boot Linux straight from it with zero graphical overhead.**
@@ -35,7 +35,7 @@ Your motherboard's AMD RAIDXpert2 NVMe storage arrays become a native, standard 
 > dropped** — this branch services the AMD NVMe RAID controller (`1022:B000`)
 > only. Do not deploy it against a spinning-disk array.
 
-*   **Kernel target:** Linux **7.0+**, consumed as an **out-of-tree DKMS**
+*   **Kernel target:** Linux **≥ 6.15** (validated on 7.0), consumed as an **out-of-tree DKMS**
     module built against the running kernel's headers — not an in-tree driver.
 *   **Verified build:** the tree compiles **cleanly, with zero warnings and zero
     errors**, against `7.0.0-34-generic` headers (a second clean build was
@@ -155,7 +155,7 @@ reported by fio.
 
 ## 🅐 Quick Start: Fresh OS Installation (From Live USB)
 
-The recommended path for a fresh Ubuntu / Kubuntu / Mint / Fedora install that
+The recommended path for a fresh Ubuntu / Kubuntu / Debian install that
 lives **on** the AMD RAIDXpert2 NVMe array. Three steps: the array is created in
 the UEFI RAIDXpert2 utility, the script stands it up and you partition it from
 the desktop installer, then the script finishes the target system.

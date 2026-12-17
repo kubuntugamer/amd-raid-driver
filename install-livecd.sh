@@ -5,6 +5,12 @@ SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 [ "$(id -u)" -eq 0 ] || { echo "Run as root: sudo $0" >&2; exit 1; }
 
+if ! command -v apt-get >/dev/null 2>&1; then
+    echo "ERROR: this installer supports apt-based live sessions (Ubuntu/Kubuntu/Debian)." >&2
+    echo "       Fedora/RHEL live images are not supported." >&2
+    exit 1
+fi
+
 # Run the whole install in a private mount namespace.
 #
 # Mount events propagate, and the live session's root is a shared peer, so
@@ -496,9 +502,18 @@ VOL_LEVEL_ARG="${3:-}"
 export DEBIAN_FRONTEND=noninteractive
 echo "==> installing build dependencies for the installed kernel(s)"
 apt-get update -qq
-KVER="$(ls /lib/modules | sort -V | tail -1)"
-apt-get install -y -qq build-essential "linux-headers-$KVER" dkms \
+apt-get install -y -qq build-essential dkms \
     initramfs-tools pciutils efibootmgr mokutil >/dev/null
+# Install headers for every installed kernel, not only the newest: the DKMS
+# loop below builds for each kernel that has a build tree.
+for k in /lib/modules/*; do
+    [ -d "$k" ] || continue
+    if apt-cache show "linux-headers-${k##*/}" >/dev/null 2>&1; then
+        apt-get install -y -qq "linux-headers-${k##*/}" >/dev/null
+    else
+        echo "    • no linux-headers-${k##*/} package; skipping ${k##*/}" >&2
+    fi
+done
 
 # --- module signing --------------------------------------------------------
 # Configured before the build so the module DKMS installs is signed, with the
@@ -528,7 +543,12 @@ fi
 # One dkms install per installed kernel: -k all also walks kernels whose
 # headers are absent and dies on them, and the live kernel is not one of these.
 echo "==> building rcraid $VER with DKMS"
-dkms add -m rcraid -v "$VER" --quiet 2>/dev/null || true
+# A re-run finds the tree already added; only a failed first add is an error.
+_dkms_status="$(dkms status -m rcraid -v "$VER" 2>/dev/null || true)"
+case "$_dkms_status" in
+    *"rcraid/"*) ;;
+    *) dkms add -m rcraid -v "$VER" --quiet ;;
+esac
 for k in /lib/modules/*; do
     [ -e "$k/build" ] || continue
     dkms install -m rcraid -v "$VER" -k "${k##*/}" --force
