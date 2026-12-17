@@ -68,10 +68,16 @@ clean:
 	@rm -f *.o *.ko *.mod.c *.mod *.symvers *.order .*.cmd
 	@rm -f src/*.o src/.*.cmd
 	@rm -rf .tmp_versions
-	@rm -rf $(ASYNC_TEST_BIN) $(dir $(ASYNC_TEST_BIN))
-	@rm -rf $(CFGWRITE_TEST_BIN) $(dir $(CFGWRITE_TEST_BIN))
-	@rm -rf $(METABUILD_TEST_BIN) $(dir $(METABUILD_TEST_BIN))
-	@rm -rf $(PARITY_TEST_BIN) $(dir $(PARITY_TEST_BIN))
+	@rm -f $(ASYNC_TEST_BIN) $(ASYNC_TEST_BIN)-asan $(ASYNC_TEST_BIN)-tsan
+	@rm -rf $(ASYNC_SHIM_DIR)
+	@rmdir $(dir $(ASYNC_TEST_BIN)) 2>/dev/null || true
+	@rm -f $(CFGWRITE_TEST_BIN)
+	@rmdir $(dir $(CFGWRITE_TEST_BIN)) 2>/dev/null || true
+	@rm -f $(METABUILD_TEST_BIN) $(STAMP_TOOL_BIN)
+	@rm -rf $(METABUILD_TEST_OUT)
+	@rmdir $(dir $(METABUILD_TEST_BIN)) 2>/dev/null || true
+	@rm -f $(PARITY_TEST_BIN)
+	@rmdir $(dir $(PARITY_TEST_BIN)) 2>/dev/null || true
 	@echo "Clean completed"
 
 # Lenient build target: extra warnings suppressed via KCFLAGS (the
