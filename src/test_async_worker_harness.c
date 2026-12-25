@@ -789,12 +789,13 @@ static void test_basic_flow(void)
 	in_hardware_context = 0;
 	CHECK(bio->endio_calls == 0, "parent ended after 1 of 2 members");
 
-	/* Last mirror: endio is queued, not issued inline. */
+	/* Last mirror: endio must come from the completion worker, not inline
+	 * from this hardware-context thread.  The worker runs concurrently, so
+	 * flush before reading the result; endio_in_hw_ctx below proves that
+	 * the endio did not run inline here. */
 	in_hardware_context = 1;
 	rc_amd_mirror_complete(it->ctx, BLK_STS_OK);
 	in_hardware_context = 0;
-	CHECK(bio->endio_calls == 0, "parent ended inline from the member context");
-	CHECK(rc_amd_inflight_contexts() == 1, "context released before endio ran");
 
 	kthread_flush_worker(&rc_amd_engine.completion_worker);
 
