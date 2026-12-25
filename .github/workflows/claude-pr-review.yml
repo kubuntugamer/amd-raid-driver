@@ -28,10 +28,16 @@ on:
   pull_request:
     types: [opened, synchronize]
 
+# A new push supersedes the review of an older commit.
+concurrency:
+  group: claude-pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   review:
     if: |
-      github.repository == 'joeytroy/amd-raid-driver' && (
+      github.repository == 'joeytroy/amd-raid-driver' &&
+      github.event.pull_request.head.repo.full_name == github.repository && (
         github.event.pull_request.author_association == 'OWNER' ||
         github.event.pull_request.author_association == 'COLLABORATOR' ||
         github.event.pull_request.author_association == 'MEMBER'
@@ -91,6 +97,9 @@ jobs:
             every case, before you finish: post exactly one summary PR
             comment with
             `gh pr comment ${{ github.event.pull_request.number }} --body "..."`.
+            The comment body MUST start with this exact HTML marker line
+            (keep it on one line, then a blank line, then the summary):
+            <!-- rcraid-review run=${{ github.run_id }} attempt=${{ github.run_attempt }} sha=${{ github.event.pull_request.head.sha }} -->
             State what you reviewed and then EITHER a short list of the
             issues you filed as inline comments, OR — if you found nothing
             — that it looks clean and is good to merge.  End the comment
@@ -143,15 +152,17 @@ jobs:
             echo "::warning::This PR modifies the review workflow — passing without a verdict. Review it by eye."
             exit 0
           fi
-          # Only the BOT's comments count, and only ones touched during THIS
-          # run — a human writing "Approved" in discussion, or a sticky
-          # comment left over from a previous commit's review, must not
-          # satisfy the gate.
+          # Only the BOT's comments count, and only a comment touched during
+          # THIS run that carries this run's marker (run id, attempt, head
+          # SHA) — a human writing "Approved", a sticky comment from an
+          # earlier commit, or a verdict posted by an overlapping older run
+          # must not satisfy the gate.
           started="$(gh run view "$GITHUB_RUN_ID" --repo "${{ github.repository }}" --json createdAt --jq .createdAt)"
+          marker="<!-- rcraid-review run=${{ github.run_id }} attempt=${{ github.run_attempt }} sha=${{ github.event.pull_request.head.sha }} -->"
           if gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
               --paginate \
-              | jq -r --arg since "$started" \
-              '.[] | select(.user.login | test("^(claude|github-actions)(\\[bot\\])?$")) | select(.updated_at >= $since) | .body' \
+              | jq -r --arg since "$started" --arg marker "$marker" \
+              '.[] | select(.user.login | test("^(claude|github-actions)(\\[bot\\])?$")) | select(.updated_at >= $since) | select(.body | contains($marker)) | .body' \
               | grep -qE "✅ Approved|⚠️ Issues found"; then
             echo "Review verdict found."
           else
