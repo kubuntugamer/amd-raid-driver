@@ -287,7 +287,10 @@ jobs:
       - name: git diff --check
         run: |
           BASE="${{ github.event.pull_request.base.sha }}"
-          if [ -z "$BASE" ]; then BASE="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"; fi
+          if [ -z "$BASE" ]; then BASE="${{ github.event.before }}"; fi
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            BASE="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+          fi
           echo "Checking $BASE..HEAD for trailing whitespace + conflict markers"
           # Exclude generated reverse-engineering dumps and vendor binaries —
           # those are reference artifacts, not source we author.
@@ -363,7 +366,10 @@ jobs:
       - name: Run checkpatch on the diff
         run: |
           BASE="${{ github.event.pull_request.base.sha }}"
-          if [ -z "$BASE" ]; then BASE="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"; fi
+          if [ -z "$BASE" ]; then BASE="${{ github.event.before }}"; fi
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            BASE="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+          fi
           # Only lint the driver sources we author, not generated RE dumps.
           git diff "$BASE" HEAD -- 'rc_*.c' 'rc_*.h' 'Makefile' > pr.diff
           if [ ! -s pr.diff ]; then echo "No source changes to check."; exit 0; fi
