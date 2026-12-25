@@ -5,6 +5,12 @@ SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 [ "$(id -u)" -eq 0 ] || { echo "Run as root: sudo $0" >&2; exit 1; }
 
+if ! command -v apt-get >/dev/null 2>&1; then
+    echo "ERROR: this installer supports apt-based live sessions (Ubuntu/Kubuntu/Debian)." >&2
+    echo "       Fedora/RHEL live images are not supported." >&2
+    exit 1
+fi
+
 # Run the whole install in a private mount namespace.
 #
 # Mount events propagate, and the live session's root is a shared peer, so
@@ -494,11 +500,44 @@ VOL_LEVEL_ARG="${3:-}"
 . /tmp/pkg/lib/secure-boot.sh
 
 export DEBIAN_FRONTEND=noninteractive
+
+# The driver needs Linux >= 6.15 (two-argument blk_rq_map_sg).
+kernel_is_supported() {
+    local rel="${1%%-*}" major minor
+    case "$rel" in
+        *.*) ;;
+        *) return 1 ;;
+    esac
+    major="${rel%%.*}"
+    minor="${rel#*.}"
+    minor="${minor%%.*}"
+    case "$major:$minor" in
+        *[!0-9:]*) return 1 ;;
+    esac
+    [ -n "$major" ] && [ -n "$minor" ] || return 1
+    [ "$major" -gt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -ge 15 ]; }
+}
+
 echo "==> installing build dependencies for the installed kernel(s)"
 apt-get update -qq
-KVER="$(ls /lib/modules | sort -V | tail -1)"
-apt-get install -y -qq build-essential "linux-headers-$KVER" dkms \
+apt-get install -y -qq build-essential dkms \
     initramfs-tools pciutils efibootmgr mokutil >/dev/null
+# Install headers for every supported installed kernel, not only the newest:
+# the DKMS loop below builds for each kernel that has a build tree.
+for k in /lib/modules/*; do
+    [ -d "$k" ] || continue
+    krel="${k##*/}"
+    if ! kernel_is_supported "$krel"; then
+        echo "    • skipping ${krel} headers: kernel is older than 6.15, which rcraid does not build for." >&2
+        echo "      Remove ${krel} or upgrade it before installing rcraid." >&2
+        continue
+    fi
+    if apt-cache show "linux-headers-${krel}" >/dev/null 2>&1; then
+        apt-get install -y -qq "linux-headers-${krel}" >/dev/null
+    else
+        echo "    • no linux-headers-${krel} package; skipping ${krel}" >&2
+    fi
+done
 
 # --- module signing --------------------------------------------------------
 # Configured before the build so the module DKMS installs is signed, with the
@@ -528,11 +567,29 @@ fi
 # One dkms install per installed kernel: -k all also walks kernels whose
 # headers are absent and dies on them, and the live kernel is not one of these.
 echo "==> building rcraid $VER with DKMS"
-dkms add -m rcraid -v "$VER" --quiet 2>/dev/null || true
+# A re-run finds the tree already added; only a failed first add is an error.
+_dkms_status="$(dkms status -m rcraid -v "$VER" 2>/dev/null || true)"
+case "$_dkms_status" in
+    *"rcraid/"*) ;;
+    *) dkms add -m rcraid -v "$VER" --quiet ;;
+esac
+built_kernels=0
 for k in /lib/modules/*; do
     [ -e "$k/build" ] || continue
-    dkms install -m rcraid -v "$VER" -k "${k##*/}" --force
+    krel="${k##*/}"
+    if ! kernel_is_supported "$krel"; then
+        echo "    • skipping DKMS build for ${krel}: kernel is older than 6.15." >&2
+        echo "      Remove ${krel} or upgrade it before installing rcraid." >&2
+        continue
+    fi
+    dkms install -m rcraid -v "$VER" -k "$krel" --force
+    built_kernels=$((built_kernels + 1))
 done
+if [ "$built_kernels" -eq 0 ]; then
+    echo "ERROR: no supported kernel (>= 6.15) with a build tree was found in the target." >&2
+    echo "       Install headers for a kernel >= 6.15, or remove old kernels, then re-run." >&2
+    exit 1
+fi
 
 install -m 0755 /tmp/pkg/packaging/sbin/rcraid-bind /usr/sbin/rcraid-bind
 sed "s/@SUBSYSTEM_VENDOR@/$SUBSYS/g" \
