@@ -514,6 +514,10 @@ sed "s/@SUBSYSTEM_VENDOR@/$SUBSYSTEM_VENDOR/g" \
     > /etc/udev/rules.d/50-rcraid.rules
 chmod 0644 /etc/udev/rules.d/50-rcraid.rules
 
+echo "==> installing /etc/udev/rules.d/61-rcraid-storage.rules"
+install -m 0644 "$SRC_DIR/packaging/udev/61-rcraid-storage.rules" \
+    /etc/udev/rules.d/61-rcraid-storage.rules
+
 echo "==> rendering /etc/modprobe.d/rcraid.conf"
 sed "s/@SUBSYSTEM_VENDOR@/$SUBSYSTEM_VENDOR/g" \
     "$SRC_DIR/packaging/modprobe.d/rcraid.conf.in" \
@@ -732,6 +736,8 @@ $([ ${#KERNELS_NO_HEADERS[@]} -gt 0 ] && echo "  WARNING        no driver built 
   Bind helper    /usr/sbin/rcraid-bind
   udev rule      /etc/udev/rules.d/50-rcraid.rules
                  (binds only devices carrying RAIDCore metadata)
+  udev rule      /etc/udev/rules.d/61-rcraid-storage.rules
+                 (by-uuid/by-label links for rcraid* devices)
   modprobe conf  /etc/modprobe.d/rcraid.conf
                  (enable_writes=1, safe_subsys_vendor=$SUBSYSTEM_VENDOR)
   initramfs      ${INITRAMFS_GENERATOR:-<none — boot-from-RAID disabled>}
