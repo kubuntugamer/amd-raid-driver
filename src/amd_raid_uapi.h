@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * AMD-RAID control-node ABI shared by the kernel bridge and rcraidXpert.
+ * AMD-RAID control-node ABI shared by the kernel bridge and userspace clients.
  *
  * The bridge is a privileged control plane, but the inventory/status reads
  * are safe for unprivileged diagnostics.  Keep this header layout-stable:
@@ -48,8 +48,8 @@ struct amd_resync_range {
 /* -------------------------------------------------------------------------
  * Hardware inventory (magic 'a')
  *
- * This is the payload rcraidXpert's dashboard reads.  Explicit padding and
- * packing keep the kernel and Qt layouts identical.
+ * This is the hardware inventory payload.  Explicit padding and packing keep
+ * the kernel and userspace layouts identical.
  * ------------------------------------------------------------------------- */
 
 #define AMD_IOCTL_MAGIC 'a'

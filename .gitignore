@@ -72,4 +72,3 @@ sessid
 # Array-mutation tooling is not shipped; the driver only assembles arrays
 # created by UEFI RAIDXpert2. See issue #16.
 src/rxp2adm.c
-rcraidXpert/

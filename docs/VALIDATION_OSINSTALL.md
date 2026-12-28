@@ -13,7 +13,6 @@ it is **not** a run of the graphical installer itself (see "What this is not").
 | Host | AMD Ryzen 7 9700X, 30 GB RAM, kernel 7.3.0-10-generic, root on USB |
 | Payload | `kubuntu-26.10-desktop-amd64.iso` → `casper/filesystem.squashfs`, 4,543,128,419 bytes (xz) |
 | Written | 8,469,456,619 bytes, 245,745 filesystem entries |
-| GUI | rcraidXpert, same build as the repo, screenshot per level below |
 
 ## Results
 

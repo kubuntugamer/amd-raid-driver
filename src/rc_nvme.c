@@ -9179,7 +9179,7 @@ int rc_volume_get_status(u32 *mask)
 }
 EXPORT_SYMBOL_GPL(rc_volume_get_status);
 
-/* Fill the rcraidXpert inventory payload from the live adapter/volume
+/* Fill the hardware inventory payload from the live adapter/volume
  * registries.  Both locks are held for the snapshot; the lock order is
  * state -> volume, and no path takes them in the opposite order. */
 int rc_volume_get_inventory(struct AmdHardwarePayload *out)

@@ -777,7 +777,8 @@ generation.
   the volume is torn down. The old `register_chrdev()` path was replaced
   because it allocated a major but never created a node.
   Read-only `AMD_IOCTL_GET_STATUS` and `AMD_IOCTL_GET_HARDWARE_INVENTORY` are
-  available without privileges, so `rcraidXpert` can open the node `O_RDONLY`.
+  available without privileges, so an unprivileged client can open the node
+  `O_RDONLY`.
   `AMD_IOCTL_FAIL_MEMBER` and `AMD_IOCTL_START_RESYNC` require
   `capable(CAP_SYS_ADMIN)` — `capable()` rather than `ns_capable()`, because
   these actions reshape state shared by the whole system — and log the caller
@@ -787,8 +788,8 @@ generation.
   The commands now target the assembled volume (`rc_volume_get_status()`,
   `rc_volume_fail_member_slot()`, `rc_volume_request_resync()`) instead of the
   idle async mirror engine. RAID 5/6 resync is refused because there is no
-  live rebuild path. The kernel and `rcraidXpert` share
-  `src/amd_raid_uapi.h` for the ioctl numbers and packed inventory payload.
+  live rebuild path. The ioctl numbers and packed inventory payload live in
+  `src/amd_raid_uapi.h`.
 - **The QEMU rig resolves a static busybox itself (issue #5).** It used
   `command -v busybox`, i.e. PATH order, which normally lands on the dynamic
   `/usr/bin/busybox` from `busybox-initramfs`; the "not static" check then
@@ -1549,10 +1550,10 @@ this command is hung" path.
 `nvme.volume_slot` set, and `AMD_IOCTL_GET_HARDWARE_INVENTORY` reports
 `is_assigned` from that slot. After a DELETE the driver therefore kept
 advertising the old members as `member` on disks that no array owned, and a
-client that trusts the flag (rcraidXpert did) could not select them for the
-next CREATE without reloading the module.
+client that trusts the flag could not select them for the next CREATE without
+reloading the module.
 
-Teardown now clears the slot with the membership, and rcraidXpert derives
+Teardown now clears the slot with the membership, so a client derives
 "member of LD n" from the arrays the driver reports rather than from
 `is_assigned` alone. Verified on hardware: CREATE RAID 5 over disks 0/1/2 →
 DELETE → `rxp2adm list` shows all four disks free → CREATE again succeeds →
