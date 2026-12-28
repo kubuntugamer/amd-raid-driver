@@ -97,7 +97,12 @@ md_le32() {
 # ---------------------------------------------------------------------------
 is_committed_member() {
     _dev="$1"
-    _tmp="${TMPDIR:-/tmp}/rcraid-bind.$$"
+    # Private file: this runs as root (often from udev), and a predictable
+    # path in /tmp could be pre-created by a local user.
+    _tmp=$(mktemp "${TMPDIR:-/tmp}/rcraid-bind.XXXXXX") || {
+        say "$_dev: cannot create temporary file — not binding"
+        return 1
+    }
     _rc=1
 
     if ! dd if="$_dev" of="$_tmp" bs=512 skip=20480 count=1 2>/dev/null; then

@@ -17,7 +17,6 @@
 
 check() {
     [ -e /etc/udev/rules.d/50-rcraid.rules ] || return 1
-    [ -e /etc/udev/rules.d/61-rcraid-storage.rules ] || return 1
     [ -x /usr/sbin/rcraid-bind ]             || return 1
     return 0
 }
@@ -38,9 +37,13 @@ install() {
     inst_simple /usr/sbin/rcraid-bind                /usr/sbin/rcraid-bind
     # rcraid-bind reads the RAIDCore metadata at LBA 0x5000 to tell a member
     # from any other 1022:b000 disk (issue #8); it refuses to bind without them.
-    inst_multiple dd od
+    inst_multiple dd od tr readlink rm mktemp
     inst_simple /etc/udev/rules.d/50-rcraid.rules    /etc/udev/rules.d/50-rcraid.rules
-    inst_simple /etc/udev/rules.d/61-rcraid-storage.rules \
-        /etc/udev/rules.d/61-rcraid-storage.rules
+    if [ -e /etc/udev/rules.d/61-rcraid-storage.rules ]; then
+        inst_simple /etc/udev/rules.d/61-rcraid-storage.rules \
+            /etc/udev/rules.d/61-rcraid-storage.rules
+    else
+        dwarn "rcraid: /etc/udev/rules.d/61-rcraid-storage.rules is missing; initramfs will have no /dev/disk/by-* links for rcraid"
+    fi
     inst_simple /etc/modprobe.d/rcraid.conf          /etc/modprobe.d/rcraid.conf
 }
