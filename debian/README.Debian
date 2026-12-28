@@ -1,0 +1,30 @@
+rcraid for Debian
+=================
+
+This package installs the rcraid kernel module source for DKMS. DKMS
+builds and installs the module. The package does not install RAID member
+binding, udev rules or initramfs hooks.
+
+AMD's chipset exposes every downstream NVMe drive behind 1022:b000,
+including the drive that carries /. The nvme driver binds these drives
+first. The rcraid driver only sees the array after a verified member is
+moved from nvme to rcbottom.
+
+To set up binding and the initramfs, use install-dkms.sh from the
+repository. It installs the complete workflow: /usr/sbin/rcraid-bind, the
+udev rules (50-rcraid.rules and 61-rcraid-storage.rules), the modprobe
+drop-in and the initramfs hooks for dracut and initramfs-tools.
+
+Do not mix this package with install-dkms.sh. The package registers the
+module in DKMS as amd-raid-driver; install-dkms.sh registers it as rcraid.
+Both install rcraid.ko, and removing one can delete the module the other
+installed. Remove this package (apt remove --purge amd-raid-driver-dkms)
+before you run install-dkms.sh.
+
+If a vendor rcraid.ko is already installed, DKMS can replace it without
+the boot-safety checks that install-dkms.sh runs. Make sure binding and
+the initramfs are in place first, and run scripts/verify-boot-safety.sh
+before you reboot. The script accepts both DKMS names.
+
+This package supports AMD NVMe RAID arrays only. The driver does not
+claim the SATA RAID device IDs.
