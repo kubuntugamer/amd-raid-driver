@@ -594,6 +594,8 @@ fi
 install -m 0755 /tmp/pkg/packaging/sbin/rcraid-bind /usr/sbin/rcraid-bind
 sed "s/@SUBSYSTEM_VENDOR@/$SUBSYS/g" \
     /tmp/pkg/packaging/udev/50-rcraid.rules.in > /etc/udev/rules.d/50-rcraid.rules
+install -m 0644 /tmp/pkg/packaging/udev/61-rcraid-storage.rules \
+    /etc/udev/rules.d/61-rcraid-storage.rules
 sed "s/@SUBSYSTEM_VENDOR@/$SUBSYS/g" \
     /tmp/pkg/packaging/modprobe.d/rcraid.conf.in > /etc/modprobe.d/rcraid.conf
 # A RAID 5/6 volume is forced read-only unless parity_writes=1 is set at load

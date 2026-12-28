@@ -9,6 +9,7 @@
 #   - rcraid.ko             (the kernel module itself)
 #   - /usr/sbin/rcraid-bind (helper that does the nvme→rcbottom rebind)
 #   - 50-rcraid.rules       (udev rule that invokes the helper)
+#   - 61-rcraid-storage.rules (by-uuid/by-label links for rcraid* devices)
 #   - rcraid.conf           (modprobe.d drop-in with enable_writes + filter)
 #
 # Numerical prefix 95 puts us after the generic block-device modules but
@@ -16,6 +17,7 @@
 
 check() {
     [ -e /etc/udev/rules.d/50-rcraid.rules ] || return 1
+    [ -e /etc/udev/rules.d/61-rcraid-storage.rules ] || return 1
     [ -x /usr/sbin/rcraid-bind ]             || return 1
     return 0
 }
@@ -38,5 +40,7 @@ install() {
     # from any other 1022:b000 disk (issue #8); it refuses to bind without them.
     inst_multiple dd od
     inst_simple /etc/udev/rules.d/50-rcraid.rules    /etc/udev/rules.d/50-rcraid.rules
+    inst_simple /etc/udev/rules.d/61-rcraid-storage.rules \
+        /etc/udev/rules.d/61-rcraid-storage.rules
     inst_simple /etc/modprobe.d/rcraid.conf          /etc/modprobe.d/rcraid.conf
 }
