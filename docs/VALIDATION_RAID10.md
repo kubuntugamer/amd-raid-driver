@@ -193,11 +193,18 @@ corruption.
       then bind and `insmod` again — or reboot) to reassemble the array
       `optimal`. Resetting one copy is not enough: it parks `needs-resync`
       while its partner is still `failed`, so no rebuild source exists.
+      ⚠️ Reload reassembles both copies as `optimal` **without resyncing
+      them**: writes made while a copy was failed reached only the survivor,
+      so the stale copy can still serve reads. Use reload recovery only on a
+      disposable array, or when **no writes** (including discard) occurred
+      while any copy was failed. On a retained array, reload is not safe
+      recovery after degraded writes.
 
 ## 4. Rebuild / resync
 
 Start with only the target copy failed and its pair partner live; after the
-fatal whole-pair test above, reload the driver first.
+fatal whole-pair test above, reload the driver first — only on a disposable
+array or when no writes occurred while a copy was failed (see step 3).
 
 - [ ] Reset a failed copy:
       `echo 1 | sudo tee /sys/bus/pci/devices/<bdf>/rcraid/reset`

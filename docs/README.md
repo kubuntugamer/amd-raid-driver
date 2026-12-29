@@ -234,8 +234,10 @@ level it found**. Read-only is a hard stop — no OS installer can write to
 it — and happens for RAID 6 (no write path) or when the driver refused to
 trust the geometry. A firmware RAID 5 volume assembles read-only until it is
 loaded with `parity_writes=1`, which the script does itself before
-continuing, so that level installs; its parity is still only meaningful for
-the regions actually written.
+continuing, so that level installs; parity is never initialised (partial-row
+writes, and full-row writes with non-page-aligned pages, only update old
+parity, so a written region can still have invalid parity until a full-row
+write on the full-row path regenerates it).
 
 **3. Run the OS installer — leave this terminal open.**
 Launch the distro's installer from the live desktop (*Install Kubuntu*,
@@ -317,6 +319,8 @@ echo 0000:82:00.0 | sudo tee /sys/bus/pci/drivers/nvme/unbind
 sudo insmod ./rcraid.ko                 # read-only (safest first run)
 # ...or, instead of the line above, load read-write:
 # sudo insmod ./rcraid.ko enable_writes=1
+# RAID 5 also needs parity_writes=1 (enable_writes=1 parity_writes=1);
+# RAID 6 stays read-only.
 
 # Confirm it came up:
 sudo dmesg | grep -E 'rcraid|rc_volume' | tail -20
@@ -324,8 +328,8 @@ lsblk /dev/rcraid0
 ```
 
 Then format/mount as any disk, e.g. a fresh whole-disk XFS. This needs the
-writable load (`enable_writes=1`, the alternative above); a read-only load
-is for inspection only:
+writable load (`enable_writes=1`, plus `parity_writes=1` on RAID 5 — the
+alternative above); a read-only load is for inspection only:
 
 ```sh
 sudo mkfs.xfs -f -d su=256k,sw=<num_members> /dev/rcraid0

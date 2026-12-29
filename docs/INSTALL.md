@@ -510,8 +510,12 @@ whether the volume is writable for the level it read. A read-only volume
 is a hard stop: RAID 6 has no write path, a RAID 5 volume is read-only
 unless loaded with `enable_writes=1 parity_writes=1` (the live installer
 re-loads it with `parity_writes=1` and carries that option into the
-target initramfs; parity outside the regions actually written is still
-uninitialised), and an untrusted geometry forces read-only too — the
+target initramfs; parity is never initialised: partial-row writes
+update the existing parity instead of creating it, and a full-row
+write whose pages are not page-aligned takes the same update path,
+so unwritten and written regions can both hold invalid parity until
+a full-row write on the full-row path regenerates it), and an
+untrusted geometry forces read-only too — the
 reason is printed from dmesg. If the volume is read-only for any reason
 other than the missing RAID 5 opt-in, recreate the array as RAID 0 or
 RAID 1 in the UEFI utility and re-run.

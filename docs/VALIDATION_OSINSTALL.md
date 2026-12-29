@@ -43,8 +43,10 @@ back from the array matched the squashfs content byte for byte.
   correctness failure — all data verified.
 - **fsck is fast on every level** because most of each volume is still
   unwritten (lazily initialised inode tables); it is not a full-media scrub.
-- RAID 5 parity is only initialised for the regions actually written. The
-  volume as a whole still carries uninitialised parity outside them.
+- RAID 5 parity is never initialised. Unwritten regions hold uninitialised
+  parity, and partial-row writes (or full-row writes with non-page-aligned
+  pages) only update the old parity, so a written region can still hold
+  invalid parity until a full-row write on the full-row path regenerates it.
 
 ## Boot test (2026-11-14)
 
