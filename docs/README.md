@@ -267,23 +267,46 @@ the *target* kernel, and writes a UEFI boot entry (plus an
 `\EFI\BOOT\BOOTX64.EFI` fallback, since installer-created entries often
 don't stick on RAIDXpert firmware).
 
-**5. Reboot.** `sudo reboot` — the system now boots from the array on its
-own. If the first boot misbehaves, do **not** add `rd.driver.blacklist=nvme`:
+**5. Check boot safety, then reboot.** Before rebooting, run
+`scripts/verify-boot-safety.sh` against the **installed system**. The script
+checks DKMS state, the module on disk and each kernel's initramfs in the
+system it runs in; run in the live session it checks the live `/boot`, not
+the target. In the Phase 1 live session the array is still up, so chroot
+into the mounted target and run it there:
+
+```sh
+sudo mount /dev/rcraid0p2 /mnt              # target root (array is up in this session)
+sudo cp scripts/verify-boot-safety.sh /mnt/tmp/
+for d in dev proc sys; do sudo mount --bind /$d /mnt/$d; done
+sudo chroot /mnt /tmp/verify-boot-safety.sh
+```
+
+Once the installed system boots, run the same script from the checkout
+there before every reboot after a kernel update.
+
+Then `sudo reboot` — the system now boots from the array on its own. If the
+first boot misbehaves, do **not** add `rd.driver.blacklist=nvme`:
 `rcraid-bind` needs the NVMe namespace to appear (it reads the RAIDCore
 metadata at LBA `0x5000` through `/dev/nvmeXn1`), so hiding `nvme` stops the
 helper from binding the array. Check instead that `rcraid` is in the
-initramfs and look for the members in `dmesg | grep -i rcraid`. Run
-`scripts/verify-boot-safety.sh` **before rebooting**, from the installed
-system: after a failed first boot it checks the live system's `/boot`, not
-the installed target's. From a live USB, mount the target root at `/mnt` and
-list the target's initramfs directly (`<kver>` is the target kernel, not the
-live kernel):
+initramfs and look for the members in `dmesg | grep -i rcraid`.
+
+From a fresh live USB the previously loaded driver is gone, so
+`/dev/rcraid0p2` does not exist yet: build and load the driver and bind the
+members first (see **Build and load by hand** below, or run
+`sudo ./install-livecd.sh` and stop at its prompt). Then mount the target
+root at `/mnt` and list the target's initramfs directly (`<kver>` is the
+target kernel, not the live kernel):
 
 ```sh
-sudo mount /dev/rcraid0p2 /mnt                              # target root
-lsinitramfs /mnt/boot/initrd.img-<kver> | grep rcraid       # initramfs-tools
-lsinitrd /mnt/boot/initramfs-<kver>.img | grep rcraid       # dracut
+sudo mount /dev/rcraid0p2 /mnt                                # target root
+lsinitramfs /mnt/boot/initrd.img-<kver> | grep 'rcraid\.ko'   # initramfs-tools
+lsinitrd /mnt/boot/initramfs-<kver>.img | grep 'rcraid\.ko'   # dracut
 ```
+
+These two commands check only that the initramfs contains the module. They
+do not run the script's DKMS, on-disk-module or kernel-header checks — use
+`scripts/verify-boot-safety.sh` for those.
 
 ### 🅑 Mount an array from an existing Linux install (DKMS, persistent)
 

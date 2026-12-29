@@ -190,13 +190,20 @@ corruption.
 - [ ] Fatal boundary: fail **both** copies of a pair. `state` → `failed` and
       new I/O fast-fails (the volume is unserviceable, not silently wrong).
 - [ ] Recover from the fatal boundary: reload the driver **with writes
-      enabled** (`sudo rmmod rcraid`, then bind and `sudo insmod ./rcraid.ko
-      enable_writes=1` — or reboot with the write option configured) to
-      reassemble the array `optimal`. A plain `insmod` leaves
-      `enable_writes=0`: the volume stays read-only and the rebuild scheduler
-      will not start a RAID 10 rebuild. Resetting one copy is not enough: it
-      parks `needs-resync` while its partner is still `failed`, so no rebuild
-      source exists.
+      enabled** to reassemble the array `optimal`. The write option must be
+      set on the load that first inserts the module: `rcraid-bind` runs
+      `modprobe rcraid` itself, so a later `sudo insmod ./rcraid.ko
+      enable_writes=1` fails with the module already loaded. Either load the
+      module with the option before binding (`sudo rmmod rcraid 2>/dev/null;
+      sudo insmod ./rcraid.ko enable_writes=1`, then bind the members), or
+      install a persistent option first (`echo 'options rcraid
+      enable_writes=1' | sudo tee /etc/modprobe.d/rcraid-writes.conf`,
+      `sudo rmmod rcraid`, then bind the members so `rcraid-bind`'s
+      `modprobe rcraid` loads it with the option). A module loaded without
+      the option leaves `enable_writes=0`: the volume stays read-only and the
+      rebuild scheduler will not start a RAID 10 rebuild. Resetting one copy
+      is not enough: it parks `needs-resync` while its partner is still
+      `failed`, so no rebuild source exists.
       ⚠️ Reload reassembles both copies as `optimal` **without resyncing
       them**: writes made while a copy was failed reached only the survivor,
       so the stale copy can still serve reads. Use reload recovery only on a
