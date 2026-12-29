@@ -272,8 +272,18 @@ own. If the first boot misbehaves, do **not** add `rd.driver.blacklist=nvme`:
 `rcraid-bind` needs the NVMe namespace to appear (it reads the RAIDCore
 metadata at LBA `0x5000` through `/dev/nvmeXn1`), so hiding `nvme` stops the
 helper from binding the array. Check instead that `rcraid` is in the
-initramfs (`scripts/verify-boot-safety.sh`) and look for the members in
-`dmesg | grep -i rcraid`.
+initramfs and look for the members in `dmesg | grep -i rcraid`. Run
+`scripts/verify-boot-safety.sh` **before rebooting**, from the installed
+system: after a failed first boot it checks the live system's `/boot`, not
+the installed target's. From a live USB, mount the target root at `/mnt` and
+list the target's initramfs directly (`<kver>` is the target kernel, not the
+live kernel):
+
+```sh
+sudo mount /dev/rcraid0p2 /mnt                              # target root
+lsinitramfs /mnt/boot/initrd.img-<kver> | grep rcraid       # initramfs-tools
+lsinitrd /mnt/boot/initramfs-<kver>.img | grep rcraid       # dracut
+```
 
 ### 🅑 Mount an array from an existing Linux install (DKMS, persistent)
 

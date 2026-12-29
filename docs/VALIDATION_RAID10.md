@@ -189,10 +189,14 @@ corruption.
       shows slot 0 `failed`.
 - [ ] Fatal boundary: fail **both** copies of a pair. `state` → `failed` and
       new I/O fast-fails (the volume is unserviceable, not silently wrong).
-- [ ] Recover from the fatal boundary: reload the driver (`sudo rmmod rcraid`,
-      then bind and `insmod` again — or reboot) to reassemble the array
-      `optimal`. Resetting one copy is not enough: it parks `needs-resync`
-      while its partner is still `failed`, so no rebuild source exists.
+- [ ] Recover from the fatal boundary: reload the driver **with writes
+      enabled** (`sudo rmmod rcraid`, then bind and `sudo insmod ./rcraid.ko
+      enable_writes=1` — or reboot with the write option configured) to
+      reassemble the array `optimal`. A plain `insmod` leaves
+      `enable_writes=0`: the volume stays read-only and the rebuild scheduler
+      will not start a RAID 10 rebuild. Resetting one copy is not enough: it
+      parks `needs-resync` while its partner is still `failed`, so no rebuild
+      source exists.
       ⚠️ Reload reassembles both copies as `optimal` **without resyncing
       them**: writes made while a copy was failed reached only the survivor,
       so the stale copy can still serve reads. Use reload recovery only on a
@@ -203,8 +207,9 @@ corruption.
 ## 4. Rebuild / resync
 
 Start with only the target copy failed and its pair partner live; after the
-fatal whole-pair test above, reload the driver first — only on a disposable
-array or when no writes occurred while a copy was failed (see step 3).
+fatal whole-pair test above, reload the driver first with `enable_writes=1`
+(see step 3) — only on a disposable array or when no writes occurred while a
+copy was failed.
 
 - [ ] Reset a failed copy:
       `echo 1 | sudo tee /sys/bus/pci/devices/<bdf>/rcraid/reset`
