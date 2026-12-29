@@ -469,46 +469,6 @@ honestly.
       Major data-loss risk on power failure. Probably won't ship
       without UPS detection + journaling.
 
-**RAID 0 tuning candidates (planned 2026-12-29) — not implemented, not
-benchmarked.** These come from a review of the live RAID 0 data path. Each
-needs a benchmark against the table above before it ships, and none may
-change the FLUSH fan-out or the per-tag PRP-buffer design:
-
-- [ ] **More I/O queues** — raise `RC_NVME_IO_QUEUE_TARGET` (4 today) and
-      `RC_VOLUME_MAX_HCTX` (8 ceiling) to 8 or 16, staying within the
-      controller's granted queue count and the SQ headroom
-      (`RC_VOLUME_SQ_INTERNAL_HEADROOM`).
-      *Touch points:* `src/rc_linux.h` (`RC_NVME_IO_QUEUE_TARGET`,
-      `io_queues[]`), `src/rc_bottom.c` (desired vector count),
-      `src/rc_nvme.c` (`RC_VOLUME_MAX_HCTX`, queue setup).
-
-- [ ] **Larger queue limits for multi-member arrays** — `max_hw_sectors` is
-      1 MiB (`RC_VOLUME_DATA_BYTES / 512`) for RAID 0/1/10; a candidate cap
-      is `member_count × 512 KiB` so each member stays within its 512 KiB
-      MDTS chunk. Keep `max_segments` (`RC_VOLUME_DATA_PAGES` = 256 for
-      RAID 0/5/6) consistent with the per-member `ms_sg` cap of
-      `RC_VOLUME_MS_PAGES_PER_MEMBER` (128 entries, 512 KiB) — a request
-      must not put more than 128 pages on one member's scatterlist.
-      *Touch points:* `rc_volume_create_disk` (`queue_limits`) in
-      `src/rc_nvme.c`.
-
-- [ ] **One lock per submit** — `rc_nvme_sq_reserve` and
-      `rc_nvme_io_submit` each take `q->lock` (`spin_lock_irqsave`) per
-      command; merge the reserve and submit under one acquisition.
-      *Touch points:* `rc_nvme_sq_reserve`, `rc_nvme_io_submit` in
-      `src/rc_nvme.c`.
-
-- [ ] **Fewer `cq_wait` wakeups** — `rc_nvme_io_queue_irq` calls
-      `wake_up(&q->cq_wait)` on entry (also on the CSTS error path) and
-      again after advancing the CQ. Wake it only when `q->sync_pending` is
-      set, so async completions do not wake waiters.
-      *Touch points:* `rc_nvme_io_queue_irq` in `src/rc_nvme.c`.
-
-- [ ] **Larger ISR completion batch** — raise the deferred-completion
-      array `done_reqs[16]` in `rc_nvme_io_queue_irq` to 32 so fewer
-      completions fall back to the softirq path under load.
-      *Touch points:* `rc_nvme_io_queue_irq` in `src/rc_nvme.c`.
-
 ---
 
 ## 🛰️ Long-horizon phases (0–8)
