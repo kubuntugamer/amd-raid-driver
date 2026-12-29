@@ -16,7 +16,16 @@
 # Exit status: 0 = every installed kernel is safe; 1 = at least one is not.
 
 set -u
-PKG=rcraid
+# install-dkms.sh registers the module as "rcraid"; the Debian package
+# registers it as "amd-raid-driver".  Accept either name.
+PKG=""
+for cand in rcraid amd-raid-driver; do
+    if dkms status "$cand" 2>/dev/null | grep -q "^$cand/"; then
+        PKG="$cand"
+        break
+    fi
+done
+PKG="${PKG:-rcraid}"
 
 # initrd images and dkms state are root-only; re-exec under sudo.
 if [ "$EUID" -ne 0 ]; then
