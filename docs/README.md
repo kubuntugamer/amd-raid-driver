@@ -272,17 +272,32 @@ don't stick on RAIDXpert firmware).
 checks DKMS state, the module on disk and each kernel's initramfs in the
 system it runs in; run in the live session it checks the live `/boot`, not
 the target. In the Phase 1 live session the array is still up, so chroot
-into the mounted target and run it there:
+into the mounted target and run it there. The installer probes
+`/dev/rcraid0p*` for the partition holding `/etc/os-release` (the same check
+as `install-livecd.sh`), so do the same instead of assuming
+`/dev/rcraid0p2`:
 
 ```sh
-sudo mount /dev/rcraid0p2 /mnt              # target root (array is up in this session)
-sudo cp scripts/verify-boot-safety.sh /mnt/tmp/
+# Find and mount the target root: the array partition with /etc/os-release.
+for p in /dev/rcraid0p*; do
+    sudo mount "$p" /mnt 2>/dev/null || continue
+    [ -e /mnt/etc/os-release ] && { echo "target root: $p"; break; }
+    sudo umount /mnt
+done
+
+# Copy the verifier into the target so it is there after boot, then run it.
+sudo mkdir -p /mnt/usr/local/sbin
+sudo install -m 0755 scripts/verify-boot-safety.sh \
+    /mnt/usr/local/sbin/rcraid-verify-boot-safety
 for d in dev proc sys; do sudo mount --bind /$d /mnt/$d; done
-sudo chroot /mnt /tmp/verify-boot-safety.sh
+sudo chroot /mnt /usr/local/sbin/rcraid-verify-boot-safety
 ```
 
-Once the installed system boots, run the same script from the checkout
-there before every reboot after a kernel update.
+`install-livecd.sh` does not copy this checkout or the script to the target,
+so the `install` line above is what puts the verifier on the installed system.
+Once it boots, run `/usr/local/sbin/rcraid-verify-boot-safety` there before
+every reboot after a kernel update. If you skipped the copy, run the script
+from any checkout of this repository on the installed system instead.
 
 Then `sudo reboot` — the system now boots from the array on its own. If the
 first boot misbehaves, do **not** add `rd.driver.blacklist=nvme`:
@@ -291,15 +306,17 @@ metadata at LBA `0x5000` through `/dev/nvmeXn1`), so hiding `nvme` stops the
 helper from binding the array. Check instead that `rcraid` is in the
 initramfs and look for the members in `dmesg | grep -i rcraid`.
 
-From a fresh live USB the previously loaded driver is gone, so
-`/dev/rcraid0p2` does not exist yet: build and load the driver and bind the
-members first (see **Build and load by hand** below, or run
-`sudo ./install-livecd.sh` and stop at its prompt). Then mount the target
-root at `/mnt` and list the target's initramfs directly (`<kver>` is the
-target kernel, not the live kernel):
+From a fresh live USB the previously loaded driver is gone, so the array's
+partitions do not exist yet: build and load the driver and bind the members
+first (see **Build and load by hand** below, or run
+`sudo ./install-livecd.sh` and stop at its prompt). Then find and mount the
+target root the same way as in the probe in step 5 (the `/dev/rcraid0p*`
+partition with `/etc/os-release`; do not assume `/dev/rcraid0p2`), and list
+the target's initramfs directly (`<kver>` is the target kernel, not the live
+kernel):
 
 ```sh
-sudo mount /dev/rcraid0p2 /mnt                                # target root
+sudo mount /dev/rcraid0p<N> /mnt                              # target root (see step 5)
 lsinitramfs /mnt/boot/initrd.img-<kver> | grep 'rcraid\.ko'   # initramfs-tools
 lsinitrd /mnt/boot/initramfs-<kver>.img | grep 'rcraid\.ko'   # dracut
 ```

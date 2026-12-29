@@ -195,15 +195,23 @@ corruption.
       `modprobe rcraid` itself, so a later `sudo insmod ./rcraid.ko
       enable_writes=1` fails with the module already loaded. Either load the
       module with the option before binding (`sudo rmmod rcraid 2>/dev/null;
-      sudo insmod ./rcraid.ko enable_writes=1`, then bind the members), or
-      install a persistent option first (`echo 'options rcraid
-      enable_writes=1' | sudo tee /etc/modprobe.d/rcraid-writes.conf`,
-      `sudo rmmod rcraid`, then bind the members so `rcraid-bind`'s
-      `modprobe rcraid` loads it with the option). A module loaded without
-      the option leaves `enable_writes=0`: the volume stays read-only and the
-      rebuild scheduler will not start a RAID 10 rebuild. Resetting one copy
-      is not enough: it parks `needs-resync` while its partner is still
-      `failed`, so no rebuild source exists.
+      sudo insmod ./rcraid.ko enable_writes=1
+      safe_subsys_vendor=<vendor>`, then bind the members), or install a
+      persistent option first (`echo 'options rcraid enable_writes=1' | sudo
+      tee /etc/modprobe.d/rcraid-writes.conf`, `sudo rmmod rcraid`, `sudo
+      modprobe rcraid`, then bind or confirm the members). `insmod` ignores
+      `/etc/modprobe.d`, so pass the array's `safe_subsys_vendor` (the value
+      recorded in `/etc/modprobe.d/rcraid.conf`) explicitly; without it the
+      filter stays at 0 and an unrelated `1022:B000` controller can be
+      probed, so keep non-member controllers bound to `nvme`. The explicit
+      `modprobe` after `rmmod` is needed because the members keep
+      `driver_override=rcbottom` but lose their NVMe namespace, so
+      `rcraid-bind` exits at its namespace check and never reaches its own
+      `modprobe`. A module loaded without the option leaves
+      `enable_writes=0`: the volume stays read-only and the rebuild scheduler
+      will not start a RAID 10 rebuild. Resetting one copy is not enough: it
+      parks `needs-resync` while its partner is still `failed`, so no rebuild
+      source exists.
       ⚠️ Reload reassembles both copies as `optimal` **without resyncing
       them**: writes made while a copy was failed reached only the survivor,
       so the stale copy can still serve reads. Use reload recovery only on a
