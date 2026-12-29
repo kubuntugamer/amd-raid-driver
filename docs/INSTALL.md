@@ -516,7 +516,8 @@ the QEMU rig, which is not an install path.
 
 Before handing `rcraid0` over, it checks `/sys/block/rcraid0/ro` and says
 whether the volume is writable for the level it read. A read-only volume
-is a hard stop: RAID 5/6 have no parity write path yet (issue #6), and an
-untrusted geometry forces read-only too — the reason is printed from
-dmesg. Recreate the array as RAID 0 or RAID 1 in the UEFI utility and
-re-run.
+is a hard stop: RAID 6 has no write path (issue #6), an untrusted geometry
+forces read-only, and a RAID 5 volume stays read-only until its parity
+initialisation pass finishes (the script loads `parity_writes=1` and waits for
+it). The reason is printed from dmesg. Recreate the array as RAID 0 or RAID 1
+in the UEFI utility and re-run.

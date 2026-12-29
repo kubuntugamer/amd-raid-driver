@@ -2,12 +2,15 @@
 
 This is the checklist for the **read-only-by-default** RAID 5 path. There is
 no destructive write phase to run: the driver refuses every write and discard
-unless loaded with `enable_writes=1 parity_writes=1`. With that opt-in, full
-rows generate P directly and partial rows are read-modify-written under one
-volume-wide write lock. There is no write-hole journal; the write path is
-QEMU-verified and was hardware-validated on a 4-member driver-stamped array on
-2026-11-13 (see below), and degraded reads/parity rebuild are hardware-validated
-(see the second run section). The parity **placement** is no
+unless loaded with `enable_writes=1 parity_writes=1`. With that opt-in,
+assembly first builds parity over the existing data (`P = XOR(data)`) and the
+volume stays read-only until that pass completes; then full rows generate P
+directly and partial rows are read-modify-written under one volume-wide write
+lock. The initialisation pass is QEMU-verified (`--parity-init`, 2026-12-29)
+but has not had a hardware run yet. There is no write-hole journal; the write
+path is QEMU-verified and was hardware-validated on a 4-member driver-stamped
+array on 2026-11-13 (see below), and degraded reads/parity rebuild are
+hardware-validated (see the second run section). The parity **placement** is no
 longer the open question — it is settled against the vendor core (§3) and the
 driver's map already follows it. What remains is corroboration on
 vendor-written bytes and power-cut behaviour.
@@ -102,7 +105,50 @@ page is partial, so the rebuild tail completes.
 Limits: one failed member only (two are fatal and the volume reports `failed`),
 writes are refused while degraded, rebuild is manual via START_RESYNC, state is
 in-memory only (a reboot reassembles as in-sync), and only 4 members × 256 KiB
-chunks were tested. The write hole and parity initialisation remain open.
+chunks were tested. The write hole remains open. Parity initialisation was
+added after this run (2026-12-29, QEMU-verified only) and has not been
+hardware-validated yet.
+
+## Parity initialisation — 2026-12-29 (QEMU only, hardware run owed)
+
+Before this change parity was never written on media: unwritten rows held
+whatever bytes the members carried, so a partial-row RMW could XOR against
+stale parity and a degraded read of that row returned wrong data. Now, when a
+RAID 5 volume assembles with `enable_writes=1 parity_writes=1`, a background
+kthread walks every user-data row and writes `P = XOR(data chunks)` to the
+dedicated parity member (`N-1`), then flushes it. The disk stays read-only
+and writes are refused until the pass finishes. Data chunks are only read; the
+pass runs at every assembly (state is in-memory, not persisted) and reports
+progress in `/sys/block/rcraid0/rcraid/state` (`initialising` → `optimal`, or
+`init-failed`), `/sys/block/rcraid0/rcraid/parity_init`
+(`initialising <done>/<total> <pct>%`, `done`, `failed <err>`, `none`) and
+debugfs `rcraid/volume` (`parity_init:` line). `parity_init_delay_ms`
+(module parameter) throttles the pass.
+
+QEMU rig check (passes 2026-12-29):
+
+```sh
+./scripts/qemu-test/run-qemu-raid-test.sh --kernel ~/vmlinuz \
+    --level raid5 --members 4 --size-mib 640 --parity-init
+```
+
+The host fills every data member's user-data region with `0x5A` and the
+parity member's with `0x33` before boot. `0x33` is never the XOR of the data
+chunks (`0x5A` for an odd data-chunk count, `0x00` for an even one), so a
+pass that did nothing fails. The guest asserts `state=initialising`, `ro=1`
+and that a write fails; waits for `parity_init=done` and `ro=0`; runs the
+full-row/RMW write test; then fails data member 0 and checks that a degraded
+read of an untouched 4 MiB region returns the original `0x5A` bytes (md5).
+The host also reads the parity member's media at 16 MiB and checks it matches
+the expected XOR pattern (`0x5A` for 4 members). The existing
+`raid5-parity-write` scenario still passes with the init pass in front.
+A system suspend stops the pass before the controller is quiesced and the last
+resume restarts it from row zero.
+
+Still to do on hardware: run the same sequence on the array box (stale user
+data, wait for init, fail a member, degraded readback) and record it in the
+results table. On large arrays the pass reads every data chunk and writes
+every parity chunk once, so the first write waits for a full-volume pass.
 
 ## Fast path — one command
 
@@ -135,7 +181,7 @@ Paste the whole output for sign-off.
 
 | What | How | Meaning |
 |---|---|---|
-| State | `cat /sys/block/rcraid0/rcraid/state` | RAID5 is `optimal`, `degraded` or `resyncing`; one failed member stays readable, writes are refused until rebuilt |
+| State | `cat /sys/block/rcraid0/rcraid/state` | RAID5 is `initialising`, `optimal`, `degraded` or `resyncing`; one failed member stays readable, writes are refused until rebuilt |
 | Members | `cat /sys/block/rcraid0/rcraid/members` | one line per LD position |
 | Detail | `/sys/kernel/debug/rcraid/volume` | level, member count, per-member state |
 | Read-only | `blockdev --getro /dev/rcraid0` | `1` without the write opt-in, `0` with it |
@@ -387,12 +433,16 @@ data nor parity and is not a substitute for a vendor-written fixture.
   before any frame is sent (§3c). This driver's own CLI can stamp RAID 5 with
   `parity_create=1`; the box's 4-member array carried a generation in that
   format, and rows 4–6 show such a volume assembling and taking writes on
-  hardware. It remains metadata only, with no initialisation of data or
-  parity, and firmware/BIOS acceptance of a driver-stamped parity generation is
+  hardware. The writer remains metadata only; with writes enabled the driver
+  now builds parity at assembly (QEMU-verified 2026-12-29, no hardware run
+  yet). Firmware/BIOS acceptance of a driver-stamped parity generation is
   untested. RAID 6 CREATE remains refused.
 - Member rebuild and degraded reads (RAID5 has no single-member reconstruction
   path in this driver).
-- Boot-from-RAID5.
+- Boot-from-RAID5. With `parity_writes=1` on a root volume the initramfs and
+  systemd do not wait for `parity_init=done`, so an early read-write remount or
+  fsck can fail; keep boot-from-RAID5 read-only until the initramfs waits for
+  the pass (QEMU `--parity-init` does not cover the installed boot path).
 - OCE / ORLM / metadata writer.
 
 ## Results
@@ -423,9 +473,11 @@ of the stamped generation, and array lifecycle is now UEFI RAIDXpert2 only.
 
 ## Promote
 
-Do **not** mark RAID 5 stable until parity rebuild and write-hole handling
-exist. Writes and placement are no longer the gate: the opt-in write path is
-hardware-validated (rows 4–6) and the layout is settled against the vendor
-code. The README row may say "opt-in writes hardware-validated; no rebuild",
-and moves to stable only when rebuild, write-hole handling, and a
-firmware-created parity array have run.
+Do **not** mark RAID 5 stable until write-hole handling exists, parity
+initialisation has had a hardware run, automatic rebuild exists, and a
+firmware-created parity array has run. Writes, placement, degraded reads and
+manual rebuild are no longer the gate: the opt-in write path and the manual
+rebuild are hardware-validated (rows 4–6 and the 2026-11-13 section), and the
+layout is settled against the vendor code. The README row may say "opt-in
+writes and degraded/rebuild hardware-validated; parity init QEMU-verified; no
+write-hole journal".

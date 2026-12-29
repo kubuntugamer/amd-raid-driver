@@ -257,7 +257,8 @@ fi
 echo "📥 Step 3: Injecting compiled out-of-tree module (rcraid.ko) with active developer override flags..."
 # A firmware-created array needs no create opt-in.  RAID 5 is the level that
 # also needs parity_writes=1 before the volume accepts writes; the re-load below
-# adds it when a firmware array assembles read-only.
+# adds it when a firmware array assembles read-only, and the driver then runs a
+# parity initialisation pass before it clears the read-only flag.
 LOAD_PARAMS=(enable_writes=1 "safe_subsys_vendor=$SUBSYSTEM_VENDOR")
 echo "    • Parameters: ${LOAD_PARAMS[*]}"
 insmod "$SRC_DIR/rcraid.ko" "${LOAD_PARAMS[@]}"
@@ -320,8 +321,9 @@ read_volume_state
 # A RAID 5 array always assembles with parity writes off — the flag is never in
 # LOAD_PARAMS, because a firmware array is not created here.  An install needs
 # the volume writable, so re-load once with the opt-in instead of sending the
-# operator back to the firmware.  Loading with it writes nothing; the flag only
-# permits writes *through* the volume afterwards.
+# operator back to the firmware.  With it, the driver rebuilds parity over the
+# existing data before enabling writes; that parity pass is the only write it
+# makes, and the wait below gives it time to finish.
 if [ "$RO_STATE" != "0" ] && [ "$VOL_LEVEL" = "RAID5" ]; then
     echo "🔁 RAID 5 assembled read-only (parity writes default off) — re-loading rcraid with parity_writes=1..."
     if ! unload_rcraid; then
@@ -338,6 +340,56 @@ if [ "$RO_STATE" != "0" ] && [ "$VOL_LEVEL" = "RAID5" ]; then
         exit 1
     fi
     read_volume_state
+fi
+
+# RAID 5 parity initialisation: with parity_writes=1 the volume stays read-only
+# until the driver has written P = XOR(data) for every row.  That is expected,
+# not a refusal — wait for the sysfs parity_init attribute to reach done.
+if [ "$RO_STATE" != "0" ] && [ "$VOL_LEVEL" = "RAID5" ]; then
+    echo "⏳ RAID 5 parity initialisation is running — waiting for it to finish..."
+    parity_waited=0
+    parity_none_polls=0
+    while [ "$RO_STATE" != "0" ]; do
+        PARITY_STATE="$(cat /sys/block/rcraid0/rcraid/parity_init 2>/dev/null || true)"
+        case "$PARITY_STATE" in
+            failed*)
+                echo "❌ RAID 5 parity initialisation failed: $PARITY_STATE" >&2
+                dmesg 2>/dev/null | grep -i "parity_init" | tail -5 | sed 's/^/     /' >&2
+                exit 1
+                ;;
+            done|"")
+                # Read-only with no pass running (or no attribute): this is a
+                # refusal, not a wait.  Refresh first in case the pass just
+                # turned the disk writable.
+                read_volume_state
+                break
+                ;;
+            none)
+                # A freshly created volume can read "none" for a moment before
+                # the worker starts.  Poll a few seconds, then treat it as a
+                # refusal (untrusted geometry / write path not capable).
+                parity_none_polls=$((parity_none_polls + 1))
+                if [ "$parity_none_polls" -ge 5 ]; then
+                    read_volume_state
+                    break
+                fi
+                ;;
+            *)
+                parity_none_polls=0
+                ;;
+        esac
+        parity_waited=$((parity_waited + 1))
+        # No timeout: stopping the wait or re-running the script would unload
+        # the module and start the full-volume pass again from row zero.
+        if [ $((parity_waited % 30)) -eq 0 ]; then
+            echo "   ... still initialising (${PARITY_STATE:-unknown}, ${parity_waited}s elapsed; Ctrl-C to stop)"
+        fi
+        sleep 1
+        read_volume_state
+    done
+    if [ "$RO_STATE" = "0" ]; then
+        echo "✅ RAID 5 parity initialisation finished."
+    fi
 fi
 
 if [ "$RO_STATE" = "0" ]; then

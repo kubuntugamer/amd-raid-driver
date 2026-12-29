@@ -234,8 +234,9 @@ level it found**. Read-only is a hard stop — no OS installer can write to
 it — and happens for RAID 6 (no write path) or when the driver refused to
 trust the geometry. A firmware RAID 5 volume assembles read-only until it is
 loaded with `parity_writes=1`, which the script does itself before
-continuing, so that level installs; its parity is still only meaningful for
-the regions actually written.
+continuing. The driver then builds parity over the existing data and keeps
+the volume read-only until that pass finishes, so parity covers the whole
+volume; the script waits for it before continuing.
 
 **3. Run the OS installer — leave this terminal open.**
 Launch the distro's installer from the live desktop (*Install Kubuntu*,
@@ -268,6 +269,11 @@ don't stick on RAIDXpert firmware).
 **5. Reboot.** `sudo reboot` — the system now boots from the array on its
 own. If the first boot misbehaves, hit `e` in GRUB and add
 `rd.driver.blacklist=nvme` to prove the rcraid path, then revert.
+
+> Boot-from-RAID5 is untested. Do **not** load a RAID 5 root volume with
+> `parity_writes=1`: the driver keeps it read-only until the background
+> parity-initialisation pass finishes, and the initramfs/systemd do not wait
+> for that pass before mounting or remounting root.
 
 > A `blacklist nvme` line in `/etc/modprobe.d` is **not** equivalent: if the
 > initramfs loads `nvme` first, the blacklist never applies and `rc_init`
@@ -368,8 +374,11 @@ Full setup, troubleshooting, and the Secure-Boot / signing details are in
   read-modify-write and writes need the opt-in below. RAID 5 has an opt-in write path (`enable_writes=1 parity_writes=1`:
   full-row parity generation plus read-modify-write for partial rows),
   hardware-validated 2026-11-13 on a 4-member array stamped by this driver;
-  RAID 6 has none. RAID 5 also has hardware-validated degraded reads and a
-  manual parity rebuild (2026-11-13); while degraded it is read-only. Array creation and deletion are
+  RAID 6 has none. With writes enabled, assembly builds parity over the
+  existing data (`P = XOR(data)`) and keeps the volume read-only until that
+  pass completes (QEMU-verified 2026-12-29; no hardware run yet). RAID 5 also
+  has hardware-validated degraded reads and a manual parity rebuild
+  (2026-11-13); while degraded it is read-only. Array creation and deletion are
   **UEFI RAIDXpert2 only**: the driver's lab metadata writer is not an
   array-lifecycle tool and must never be pointed at firmware-managed members
   (issue #16). Vendor parity placement is settled against

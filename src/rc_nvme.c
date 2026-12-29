@@ -178,6 +178,39 @@ module_param_named(resync_delay_ms, rc_volume_resync_delay_ms, uint, 0644);
 MODULE_PARM_DESC(resync_delay_ms,
 		 "Delay in ms between 128 KiB resync copy chunks (0 = full speed).");
 
+/* RAID 5 parity initialisation.  Parity is never stored on media by the
+ * driver, so every assembly with parity writes enabled runs a background
+ * pass over the user-data rows: P = XOR(data chunks) for every row.  Writes
+ * stay refused (disk read-only) until that pass completes, because the RMW
+ * path trusts the old parity it reads.  Progress is reported through the
+ * sysfs `state`/`parity_init` attributes and debugfs.  In-memory only: a
+ * reload runs the pass again. */
+enum rc_parity_init_state {
+	RC_PARITY_INIT_NONE = 0,
+	RC_PARITY_INIT_RUNNING,
+	RC_PARITY_INIT_DONE,
+	RC_PARITY_INIT_FAILED,
+};
+static struct task_struct *rc_volume_parity_init_thread;	/* under rc_volume_lock */
+/* Serializes stop callers: the pointer is cleared before kthread_stop()
+ * waits, so a second stopper (another member removal or teardown) must not
+ * return while the first is still joining the worker. */
+static DEFINE_MUTEX(rc_volume_parity_init_stop_lock);
+static atomic_t rc_volume_parity_init_state = ATOMIC_INIT(RC_PARITY_INIT_NONE);
+static atomic64_t rc_volume_parity_init_cursor; /* logical sectors done */
+static u64 rc_volume_parity_init_total;   /* logical sectors to cover */
+static int rc_volume_parity_init_error;
+
+static const char *rc_parity_init_state_name(int st)
+{
+	switch (st) {
+	case RC_PARITY_INIT_RUNNING: return "initialising";
+	case RC_PARITY_INIT_DONE:    return "done";
+	case RC_PARITY_INIT_FAILED:  return "failed";
+	default:                     return "none";
+	}
+}
+
 static const char *rc_member_state_name(enum rc_member_state st)
 {
 	switch (st) {
@@ -435,6 +468,13 @@ static int rc_volume_parity_create;
 module_param_named(parity_create, rc_volume_parity_create, int, 0444);
 MODULE_PARM_DESC(parity_create,
 		 "If non-zero, allow CREATE to stamp a RAID 5 array over zeroed members. The writer emits metadata only: the data/parity region is not initialised, so only use freshly erased disks and zero the volume before writing. RAID 6 stays refused.");
+
+/* Throttle between parity-initialisation rows on RAID 5 (0 = full speed).
+ * Runtime-tunable; mainly so the QEMU rig can observe the read-only phase. */
+static unsigned int rc_volume_parity_init_delay_ms;
+module_param_named(parity_init_delay_ms, rc_volume_parity_init_delay_ms, uint, 0644);
+MODULE_PARM_DESC(parity_init_delay_ms,
+		 "Delay in ms between RAID 5 parity-initialisation rows (0 = full speed).");
 
 /* Metadata write probe.  Off by default; the QEMU rig turns it on.  When
  * set, the driver rewrites a member's RC_MetaData block at LBA 0x5000
@@ -4339,8 +4379,9 @@ static int rc_volume_parity_buf_acquire(void)
  * every non-parity level (they have their own write paths), false for
  * RAID 6 (no dual-parity writes), and for RAID 5 only when the operator
  * opted in, the pool exists, the chunk fits one per-member sg array and a
- * whole row fits one request. */
-static bool rc_volume_parity_write_ready(void)
+ * whole row fits one request.  Says nothing about parity initialisation;
+ * that is rc_volume_parity_write_ready(). */
+static bool rc_volume_parity_write_capable(void)
 {
 	u32 row;
 
@@ -4356,6 +4397,20 @@ static bool rc_volume_parity_write_ready(void)
 		return false;
 	row = rc_volume_stripe_sectors * (u32)(rc_volume_member_count - 1);
 	return row && row <= (RC_VOLUME_DATA_BYTES / 512);
+}
+
+/* Is the RAID 5 write path usable right now?  A capable volume becomes
+ * ready only after its parity initialisation pass has completed; before
+ * that (or after a failed pass) every write is refused.  Non-parity levels
+ * carry their own write paths and do not depend on the init state. */
+static bool rc_volume_parity_write_ready(void)
+{
+	if (!rc_volume_parity_write_capable())
+		return false;
+	if (rc_volume_raid_level == RC_LDT_RAID5)
+		return atomic_read(&rc_volume_parity_init_state) ==
+		       RC_PARITY_INIT_DONE;
+	return true;
 }
 
 /* Does [pos, pos + nr_sectors) cover exactly one complete RAID 5 row? */
@@ -4460,6 +4515,266 @@ static void rc_volume_xor(void *dst, const void *src, u32 bytes)
 
 	for (i = 0; i < bytes / sizeof(u64); i++)
 		d[i] ^= s[i];
+}
+
+/*
+ * RAID 5 parity initialisation worker.  Walks every user-data row and
+ * writes P = XOR(data chunks) to the dedicated parity member (N-1).  Data
+ * chunks are only read.  Runs before writes are accepted; the caller keeps
+ * the disk read-only until this completes.
+ *
+ * Each row's reads, XOR and parity write run under rc_volume_parity_lock,
+ * the same lock every other parity consumer takes, and are released per
+ * row so control I/O (and a teardown stop) is not starved.  A member that
+ * fails mid-pass aborts the pass: parity is then incomplete, so the volume
+ * stays read-only and the state reports the failure.
+ */
+static int rc_volume_parity_init_fn(void *arg)
+{
+	const u32 chunk = rc_volume_stripe_sectors;
+	const u32 chunk_bytes = chunk * 512u;
+	const int nm = rc_volume_member_count;
+	const int parity = nm - 1;
+	const u32 row_sectors = chunk * (u32)parity;
+	const u64 total = rc_volume_parity_init_total;
+	u64 rows, row;
+	int ret = 0, retries = 0;
+
+	rc_printk(RC_NOTE,
+		  "rc_volume_parity_init: starting — %llu logical sectors, %u-sector chunk, %d members\n",
+		  (unsigned long long)total, chunk, nm);
+
+	if (nm < 3 || nm > RC_VOLUME_MAX_MEMBERS || !chunk || !row_sectors ||
+	    !chunk_bytes || !rc_volume_rmw_bytes ||
+	    !rc_volume_rmw[parity].va) {
+		rc_printk(RC_ERROR,
+			  "rc_volume_parity_init: bad geometry or missing chunk buffers (members=%d chunk=%u rmw=%u)\n",
+			  nm, chunk, rc_volume_rmw_bytes);
+		ret = -EINVAL;
+		goto out;
+	}
+	rows = DIV_ROUND_UP_ULL(total, row_sectors);
+
+	for (row = 0; row < rows; ) {
+		const u64 data_lba = row * chunk;
+		u32 live;
+		u8 *pd;
+		int m, rc = 0;
+
+		if (kthread_should_stop()) {
+			ret = -ENODEV;
+			goto out;
+		}
+
+		down(&rc_volume_parity_lock);
+		live = (u32)atomic_read(&rc_volume_live_mask);
+		if (live != (u32)(BIT(nm) - 1)) {
+			up(&rc_volume_parity_lock);
+			rc_printk(RC_ERROR,
+				  "rc_volume_parity_init: member set changed (live_mask=0x%x) at row %llu — aborting\n",
+				  live, (unsigned long long)row);
+			ret = -EIO;
+			goto out;
+		}
+		pd = rc_volume_rmw[parity].va;
+		memset(pd, 0, chunk_bytes);
+		for (m = 0; m < parity; m++) {
+			struct rc_adapter *a = rc_volume_members[m];
+
+			if (!a) {
+				rc = -ENODEV;
+				break;
+			}
+			if (data_lba + rc_volume_member_phys_offset[m] + chunk >
+			    a->ctx.nvme.ns1_nsze) {
+				rc_printk(RC_ERROR,
+					  "rc_volume_parity_init: row %llu member %d exceeds device size — aborting\n",
+					  (unsigned long long)row, m);
+				rc = -EINVAL;
+				break;
+			}
+			rc = rc_volume_rmw_io(m, RC_NVME_NVM_OP_READ,
+					      data_lba +
+					      rc_volume_member_phys_offset[m],
+					      chunk);
+			if (rc)
+				break;
+			rc_volume_xor(pd, rc_volume_rmw[m].va, chunk_bytes);
+		}
+		if (!rc) {
+			struct rc_adapter *a = rc_volume_members[parity];
+
+			if (!a) {
+				rc = -ENODEV;
+			} else if (data_lba +
+				   rc_volume_member_phys_offset[parity] + chunk >
+				   a->ctx.nvme.ns1_nsze) {
+				rc_printk(RC_ERROR,
+					  "rc_volume_parity_init: row %llu parity member exceeds device size — aborting\n",
+					  (unsigned long long)row);
+				rc = -EINVAL;
+			} else {
+				rc = rc_volume_rmw_io(parity, RC_NVME_NVM_OP_WRITE,
+						      data_lba +
+						      rc_volume_member_phys_offset[parity],
+						      chunk);
+			}
+		}
+		up(&rc_volume_parity_lock);
+
+		if (rc) {
+			/* Only -EBUSY (the sync helper's queue was busy and the
+			 * command was not submitted) is safe to retry with the
+			 * same buffers.  -ETIMEDOUT leaves a command that may still
+			 * DMA into them, so fail the pass instead of retrying. */
+			if (rc == -EBUSY &&
+			    ++retries <= RC_RESYNC_MAX_RETRIES) {
+				rc_printk(RC_WARN,
+					  "rc_volume_parity_init: transient error (%d) at row %llu — retry %d/%d\n",
+					  rc, (unsigned long long)row, retries,
+					  RC_RESYNC_MAX_RETRIES);
+				msleep(20);
+				continue;
+			}
+			rc_printk(RC_ERROR,
+				  "rc_volume_parity_init: row %llu failed (%d) — aborting\n",
+				  (unsigned long long)row, rc);
+			ret = rc;
+			goto out;
+		}
+		retries = 0;
+		row++;
+		atomic64_set(&rc_volume_parity_init_cursor,
+			     min_t(u64, row * (u64)row_sectors, total));
+		if (rc_volume_parity_init_delay_ms)
+			msleep(rc_volume_parity_init_delay_ms);
+		cond_resched();
+	}
+
+	/* Flush the freshly written parity before writes are accepted, so the
+	 * first RMW cannot read a parity chunk still sitting in a controller
+	 * cache behind a later data write.  Hold rc_volume_parity_lock across
+	 * the flush: the sync helper shares queue 0's single completion
+	 * handshake, so a degraded read must not issue a synchronous command
+	 * against the parity member while this flush is in flight. */
+	down(&rc_volume_parity_lock);
+	retries = 0;
+	for (;;) {
+		ret = rc_nvme_flush(rc_volume_members[parity]);
+		if (!ret)
+			break;
+		if (++retries > RC_RESYNC_MAX_RETRIES) {
+			rc_printk(RC_ERROR,
+				  "rc_volume_parity_init: parity flush failed (%d) — aborting\n",
+				  ret);
+			break;
+		}
+		msleep(20);
+	}
+	up(&rc_volume_parity_lock);
+	if (ret)
+		goto out;
+
+out:
+	mutex_lock(&rc_volume_lock);
+	if (rc_volume_parity_init_thread == current) {
+		rc_volume_parity_init_error = ret;
+		atomic_set(&rc_volume_parity_init_state,
+			  ret ? RC_PARITY_INIT_FAILED : RC_PARITY_INIT_DONE);
+		if (!ret) {
+			rc_printk(RC_NOTE,
+				  "rc_volume_parity_init: complete — %llu logical sectors, parity valid; RAID 5 writes enabled\n",
+				  (unsigned long long)total);
+			if (rc_volume_disk && rc_volume_enable_writes &&
+			    !rc_volume_geometry_untrust_reason &&
+			    rc_volume_parity_write_ready())
+				set_disk_ro(rc_volume_disk, 0);
+		} else {
+			rc_printk(RC_ERROR,
+				  "rc_volume_parity_init: FAILED (%d) at %llu/%llu — volume stays READ-ONLY\n",
+				  ret,
+				  (unsigned long long)atomic64_read(&rc_volume_parity_init_cursor),
+				  (unsigned long long)total);
+		}
+	}
+	mutex_unlock(&rc_volume_lock);
+	return ret;
+}
+
+/* Start the pass.  Called with rc_volume_lock held from create_disk, after
+ * the disk exists and is read-only.  The worker clears the read-only flag
+ * itself once parity is valid. */
+static void rc_volume_parity_init_start(u64 total_sectors)
+{
+	struct task_struct *t;
+
+	if (rc_volume_parity_init_thread || !total_sectors)
+		return;
+	rc_volume_parity_init_total = total_sectors;
+	atomic64_set(&rc_volume_parity_init_cursor, 0);
+	rc_volume_parity_init_error = 0;
+	atomic_set(&rc_volume_parity_init_state, RC_PARITY_INIT_RUNNING);
+	t = kthread_run(rc_volume_parity_init_fn, NULL, "rcraid-parity-init");
+	if (IS_ERR(t)) {
+		rc_printk(RC_ERROR,
+			  "rc_volume_parity_init: failed to start thread (%ld) — volume stays READ-ONLY\n",
+			  PTR_ERR(t));
+		atomic_set(&rc_volume_parity_init_state, RC_PARITY_INIT_FAILED);
+		rc_volume_parity_init_error = (int)PTR_ERR(t);
+		return;
+	}
+	get_task_struct(t);
+	rc_volume_parity_init_thread = t;
+}
+
+/* Stop the pass and reap its thread.  Never called with rc_volume_lock
+ * held (kthread_stop sleeps).  Idempotent, and serialized: every caller
+ * returns only after the worker has exited, so a concurrent teardown can
+ * never free the buffers it uses. */
+static void rc_volume_parity_init_stop(void)
+{
+	struct task_struct *t;
+
+	mutex_lock(&rc_volume_parity_init_stop_lock);
+	mutex_lock(&rc_volume_lock);
+	t = rc_volume_parity_init_thread;
+	rc_volume_parity_init_thread = NULL;
+	mutex_unlock(&rc_volume_lock);
+	if (t) {
+		kthread_stop(t);
+		put_task_struct(t);
+	}
+	mutex_unlock(&rc_volume_parity_init_stop_lock);
+}
+
+/* After a system suspend/resume cycle: restart a pass that suspend stopped,
+ * once every member is usable again.  Called per adapter from the PM hooks;
+ * the last member to resume sees no dead or still-frozen member and starts
+ * the pass from row zero. */
+static void rc_volume_parity_init_resume(void)
+{
+	int i;
+
+	mutex_lock(&rc_volume_lock);
+	if (atomic_read(&rc_volume_parity_init_state) !=
+		    RC_PARITY_INIT_RUNNING ||
+	    rc_volume_parity_init_thread || !rc_volume_disk ||
+	    !rc_volume_parity_init_total)
+		goto out;
+	for (i = 0; i < rc_volume_member_count && i < RC_VOLUME_MAX_MEMBERS;
+	     i++) {
+		struct rc_adapter *a = rc_volume_members[i];
+
+		if (a && (READ_ONCE(a->ctx.nvme.dead) ||
+			  a->ctx.nvme.pm_frozen_disk))
+			goto out;
+	}
+	rc_printk(RC_NOTE,
+		  "rc_volume_parity_init: restarting after resume — %llu logical sectors\n",
+		  (unsigned long long)rc_volume_parity_init_total);
+	rc_volume_parity_init_start(rc_volume_parity_init_total);
+out:
+	mutex_unlock(&rc_volume_lock);
 }
 
 /* Reconstruct one missing chunk into rc_volume_rmw[target].va.
@@ -6457,6 +6772,26 @@ static blk_status_t rc_volume_queue_rq(struct blk_mq_hw_ctx *hctx,
 	 * never silently accepted. */
 	if ((rc_volume_raid_level == RC_LDT_RAID5 ||
 	     rc_volume_raid_level == RC_LDT_RAID6) && op != REQ_OP_READ) {
+		int pis = atomic_read(&rc_volume_parity_init_state);
+
+		/* RAID 5 writes are refused until the parity initialisation pass
+		 * has completed (and after it failed).  The disk is read-only in
+		 * that state too; this is the belt-and-braces check for a request
+		 * that races the flag flip. */
+		if (rc_volume_raid_level == RC_LDT_RAID5 &&
+		    (pis == RC_PARITY_INIT_RUNNING ||
+		     pis == RC_PARITY_INIT_FAILED)) {
+			printk_ratelimited(KERN_ERR
+				"rcraid: %s: op=%u pos=%llu len=%u refused — RAID 5 parity initialisation is %s; writes stay disabled until it completes\n",
+				rc_volume_disk ? rc_volume_disk->disk_name : "?",
+				op, (unsigned long long)pos, nr_sectors,
+				rc_parity_init_state_name(pis));
+			blk_mq_start_request(req);
+			if (rc_volume_claim_completion(pdu))
+				blk_mq_end_request(req, BLK_STS_IOERR);
+			return BLK_STS_OK;
+		}
+
 		if (op == REQ_OP_WRITE &&
 		    rc_volume_parity_full_row(pos, nr_sectors) &&
 		    rc_volume_request_prp_aligned(req)) {
@@ -8057,7 +8392,7 @@ static int rc_volume_create_disk(void)
 		 * the chunk split stays and writes remain off —
 		 * rc_volume_parity_write_ready(). */
 		if (rc_volume_raid_level == RC_LDT_RAID5 &&
-		    rc_volume_parity_write_ready()) {
+		    rc_volume_parity_write_capable()) {
 			lim.max_hw_sectors = rc_volume_stripe_sectors *
 					     (u32)(rc_volume_member_count - 1);
 			lim.chunk_sectors  = 0;
@@ -8115,9 +8450,13 @@ static int rc_volume_create_disk(void)
 
 		if ((rc_volume_raid_level == RC_LDT_RAID5 ||
 		     rc_volume_raid_level == RC_LDT_RAID6) &&
-		    !rc_volume_parity_write_ready())
+		    !rc_volume_parity_write_capable())
 			rc_printk(RC_NOTE,
 				  "rc_volume_create_disk: RAID 5/6 is assembled READ-ONLY: parity writes need enable_writes=1, parity_writes=1 and a full-row-capable geometry (issue #6)\n");
+		else if (rc_volume_raid_level == RC_LDT_RAID5 &&
+			 rc_volume_enable_writes && geom_trusted)
+			rc_printk(RC_NOTE,
+				  "rc_volume_create_disk: RAID 5 parity initialisation runs before writes are accepted — disk is READ-ONLY until it completes\n");
 
 		if (!rc_volume_enable_writes || !geom_trusted ||
 		    !rc_volume_parity_write_ready())
@@ -8134,7 +8473,7 @@ static int rc_volume_create_disk(void)
 		else if (!rc_volume_enable_writes)
 			rc_printk(RC_NOTE,
 				  "rc_volume_create_disk: writes disabled (load with enable_writes=1 to allow)\n");
-		else if (!rc_volume_parity_write_ready())
+		else if (!rc_volume_parity_write_capable())
 			rc_printk(RC_WARN,
 				  "rc_volume_create_disk: writes stay READ-ONLY for this level — see the RAID 5/6 note above\n");
 		else
@@ -8147,6 +8486,15 @@ static int rc_volume_create_disk(void)
 		goto err_put_disk;
 
 	rc_volume_sysfs_register();
+
+	/* RAID 5 with writes requested: build parity over the existing user
+	 * data before the first write.  The disk stays read-only (set above)
+	 * until the worker finishes. */
+	if (rc_volume_raid_level == RC_LDT_RAID5 &&
+	    rc_volume_parity_writes && rc_volume_enable_writes &&
+	    rc_volume_geometry_untrust_reason == NULL &&
+	    rc_volume_parity_write_capable())
+		rc_volume_parity_init_start(total_sectors);
 
 	rc_printk(RC_NOTE,
 		  "rc_volume_create_disk: /dev/%s up, %llu sectors (%llu MiB, %s)\n",
@@ -8905,6 +9253,8 @@ void rc_volume_teardown(void)
 	cancel_delayed_work_sync(&rc_volume_assemble_work);
 	/* Stop a running resync before the members it reads/writes go away. */
 	rc_volume_resync_stop();
+	/* Same for a RAID 5 parity initialisation pass. */
+	rc_volume_parity_init_stop();
 	/* The rebuild scheduler may have been re-armed by the resync's exit
 	 * path or by a registration racing the teardown.  tearing_down (set
 	 * above) makes any run that starts from here on bail before spawning;
@@ -8960,6 +9310,10 @@ void rc_volume_teardown(void)
 	atomic_set(&rc_volume_wgen_count[1], 0);
 	rc_volume_resync_total = 0;
 	rc_volume_resync_slot = -1;
+	rc_volume_parity_init_total = 0;
+	rc_volume_parity_init_error = 0;
+	atomic64_set(&rc_volume_parity_init_cursor, 0);
+	atomic_set(&rc_volume_parity_init_state, RC_PARITY_INIT_NONE);
 	rc_volume_member_count = 0;
 	rc_volume_stripe_sectors = 0;
 	rc_volume_raid10_cols = 0;
@@ -9022,6 +9376,17 @@ int rc_volume_debugfs_show(struct seq_file *m, void *unused)
 			       : 0ULL);
 	}
 
+	if (rc_volume_raid_level == RC_LDT_RAID5) {
+		u64 cur = (u64)atomic64_read(&rc_volume_parity_init_cursor);
+		u64 tot = rc_volume_parity_init_total;
+
+		seq_printf(m, "parity_init: %s %llu/%llu sectors (%llu%%)\n",
+			   rc_parity_init_state_name(atomic_read(&rc_volume_parity_init_state)),
+			   (unsigned long long)cur, (unsigned long long)tot,
+			   tot ? (unsigned long long)div64_u64(cur * 100, tot)
+			       : 0ULL);
+	}
+
 	if (!rc_volume_disk)
 		seq_puts(m, "state: unassembled\n");
 	else if (nlive == 0)
@@ -9030,11 +9395,18 @@ int rc_volume_debugfs_show(struct seq_file *m, void *unused)
 		seq_puts(m, "state: resyncing\n");
 	else if (nlive < rc_volume_member_count &&
 		 (rc_volume_raid_level == RC_LDT_RAID1 ||
-		  (rc_volume_raid_level == RC_LDT_RAID10 &&
+		  ((rc_volume_raid_level == RC_LDT_RAID10 ||
+		    rc_volume_raid_level == RC_LDT_RAID5) &&
 		   rc_volume_can_serve())))
 		seq_puts(m, "state: degraded\n");
 	else if (nlive < rc_volume_member_count)
 		seq_puts(m, "state: failed\n");
+	else if (rc_volume_raid_level == RC_LDT_RAID5 &&
+		 atomic_read(&rc_volume_parity_init_state) == RC_PARITY_INIT_RUNNING)
+		seq_puts(m, "state: initialising\n");
+	else if (rc_volume_raid_level == RC_LDT_RAID5 &&
+		 atomic_read(&rc_volume_parity_init_state) == RC_PARITY_INIT_FAILED)
+		seq_puts(m, "state: init-failed\n");
 	else
 		seq_puts(m, "state: optimal\n");
 	mutex_unlock(&rc_volume_lock);
@@ -9069,6 +9441,14 @@ static const char *rc_volume_state_str(void)
 		    rc_volume_can_serve())
 			return "degraded";
 		return "failed";
+	}
+	if (rc_volume_raid_level == RC_LDT_RAID5) {
+		int pis = atomic_read(&rc_volume_parity_init_state);
+
+		if (pis == RC_PARITY_INIT_RUNNING)
+			return "initialising";
+		if (pis == RC_PARITY_INIT_FAILED)
+			return "init-failed";
 	}
 	return "optimal";
 }
@@ -9128,6 +9508,40 @@ static ssize_t resync_progress_show(struct device *dev,
 	return n;
 }
 static DEVICE_ATTR_RO(resync_progress);
+
+static ssize_t parity_init_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	int pis;
+	u64 cur, tot;
+	ssize_t n;
+
+	mutex_lock(&rc_volume_lock);
+	pis = atomic_read(&rc_volume_parity_init_state);
+	cur = (u64)atomic64_read(&rc_volume_parity_init_cursor);
+	tot = rc_volume_parity_init_total;
+	switch (pis) {
+	case RC_PARITY_INIT_RUNNING:
+		n = sysfs_emit(buf, "initialising %llu/%llu %llu%%\n",
+			      (unsigned long long)cur,
+			      (unsigned long long)tot,
+			      tot ? (unsigned long long)div64_u64(cur * 100, tot)
+				  : 0ULL);
+		break;
+	case RC_PARITY_INIT_DONE:
+		n = sysfs_emit(buf, "done\n");
+		break;
+	case RC_PARITY_INIT_FAILED:
+		n = sysfs_emit(buf, "failed %d\n", rc_volume_parity_init_error);
+		break;
+	default:
+		n = sysfs_emit(buf, "none\n");
+		break;
+	}
+	mutex_unlock(&rc_volume_lock);
+	return n;
+}
+static DEVICE_ATTR_RO(parity_init);
 
 /* UAPI raid-level spelling.  The kernel's RC_LDT_* values are on-disk
  * DeviceType tags, not the numbers userspace expects. */
@@ -9440,6 +9854,7 @@ static struct attribute *rc_volume_sysfs_attrs[] = {
 	&dev_attr_state.attr,
 	&dev_attr_members.attr,
 	&dev_attr_resync_progress.attr,
+	&dev_attr_parity_init.attr,
 	&dev_attr_fail_member.attr,
 	NULL,
 };
@@ -9525,8 +9940,10 @@ void rc_volume_remove_member(struct rc_adapter *adapter)
 		 * caller frees this adapter's I/O queues out from under it.
 		 * Never-registered foreign devices (volume_slot -1) skip
 		 * this, so unrelated churn still can't abort a rebuild. */
-		if (READ_ONCE(adapter->ctx.nvme.volume_slot) >= 0)
+		if (READ_ONCE(adapter->ctx.nvme.volume_slot) >= 0) {
 			rc_volume_resync_stop();
+			rc_volume_parity_init_stop();
+		}
 		return;
 	}
 	slot = -1;
@@ -9544,6 +9961,7 @@ void rc_volume_remove_member(struct rc_adapter *adapter)
 	 * overwritten to failed below); a future re-add restarts the copy
 	 * from scratch. */
 	rc_volume_resync_stop();
+	rc_volume_parity_init_stop();
 
 	mutex_lock(&rc_volume_lock);
 	for (i = 0; i < RC_VOLUME_MAX_MEMBERS; i++)
@@ -10053,6 +10471,11 @@ int rc_nvme_pm_suspend_adapter(struct rc_adapter *adapter)
 		  "rc_nvme_pm_suspend_adapter: %s quiescing for S3/S4\n",
 		  pci_name(adapter->pdev));
 
+	/* Stop a RAID 5 parity-initialisation pass before the controller is
+	 * disabled; its synchronous commands bypass blk-mq and would time
+	 * out against a quiesced device.  Resume restarts it from row zero. */
+	rc_volume_parity_init_stop();
+
 	/* Drain the volume BEFORE taking admin_mutex: a straggler that
 	 * times out during the wait needs auto-reset, which takes the
 	 * mutex itself. */
@@ -10157,6 +10580,7 @@ int rc_nvme_pm_suspend_adapter(struct rc_adapter *adapter)
 			put_device(disk_to_dev(nvme->pm_frozen_disk));
 			nvme->pm_frozen_disk = NULL;
 		}
+		rc_volume_parity_init_resume();
 		return ret;
 	}
 	return 0;
@@ -10198,6 +10622,7 @@ int rc_nvme_pm_resume_adapter(struct rc_adapter *adapter)
 		put_device(disk_to_dev(nvme->pm_frozen_disk));
 		nvme->pm_frozen_disk = NULL;
 	}
+	rc_volume_parity_init_resume();
 	return ret;
 }
 

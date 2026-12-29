@@ -46,6 +46,7 @@ CHUNK_INDEX=3
 FAIL_MEMBER=0
 OMIT_MEMBER=0
 PARITY_WRITES=0
+PARITY_INIT=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -71,6 +72,12 @@ while [ $# -gt 0 ]; do
         # (parity_writes=1): one complete row must write and read back,
         # a partial row must be refused.
         --parity-writes) PARITY_WRITES=1; shift ;;
+        # RAID 5 parity-initialisation scenario: pre-fill the member user
+        # areas with stale bytes, let the driver rebuild parity at assembly,
+        # prove writes are refused until that pass ends, then fail a data
+        # member and verify a degraded read of the original bytes.
+        # Implies --parity-writes.
+        --parity-init) PARITY_INIT=1; PARITY_WRITES=1; shift ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -81,6 +88,10 @@ if { [ "$FAIL_MEMBER" = 1 ] || [ "$OMIT_MEMBER" = 1 ]; } && [ "$LEVEL" != raid1 
 fi
 if [ "$PARITY_WRITES" = 1 ] && [ "$LEVEL" != raid5 ]; then
     echo "--parity-writes requires --level raid5" >&2
+    exit 2
+fi
+if [ "$PARITY_INIT" = 1 ] && [ "$LEVEL" != raid5 ]; then
+    echo "--parity-init requires --level raid5" >&2
     exit 2
 fi
 [ -n "$KERNEL" ] || KERNEL="/boot/vmlinuz-$KVER"
@@ -214,6 +225,55 @@ if [ "$PARITY_WRITES" = 1 ]; then
     fi
 fi
 
+# RAID 5 parity-init scenario: before boot, data members' user-data regions
+# are filled with 0x5A and the parity member's with 0x33.  0x33 is never the
+# XOR of the data chunks (0x5A for odd data-chunk count, 0x00 for even), so a
+# pass that did nothing fails.  Only a correct initialisation pass turns the
+# parity member into P = XOR(data chunks); a degraded read afterwards proves it.
+PARITY_INIT_MD5=""
+PARITY_EXPECT_MD5=""
+PARITY_INIT_WAIT_S=120
+if [ "$PARITY_INIT" = 1 ]; then
+    UD_SECTORS="$(echo "$MKMETA_OUT" | awk -F= '/^userdata_offset_sectors=/ {print $2}')"
+    [ -n "$UD_SECTORS" ] || { echo "parity-init: no userdata_offset_sectors from the writer" >&2; exit 1; }
+    [ $(( UD_SECTORS % 2048 )) -eq 0 ] || { echo "parity-init: userdata offset is not MiB-aligned" >&2; exit 2; }
+    UD_MIB=$(( UD_SECTORS / 2048 ))
+    FILL_MIB=$(( SIZE_MIB - UD_MIB ))
+    [ "$FILL_MIB" -gt 0 ] || { echo "parity-init: image too small for the user-data region" >&2; exit 2; }
+    # Data members hold 0x5A; the parity member holds 0x33, which is NOT
+    # the XOR of the data chunks (0x5A for an odd data-chunk count, 0x00
+    # for an even one).  A pass that did nothing therefore fails both the
+    # degraded-read check and the host media check.
+    echo "==> filling ${FILL_MIB} MiB of user data: data members 0x5A, parity member 0x33"
+    idx=0
+    for img in "${IMAGES[@]}"; do
+        fill_byte='\132'
+        if [ $(( idx + 1 )) -eq "$MEMBERS" ]; then
+            fill_byte='\063'
+        fi
+        dd if=/dev/zero bs=1M count="$FILL_MIB" 2>/dev/null | tr '\000' "$fill_byte" | \
+            dd of="$img" bs=1M seek="$UD_MIB" conv=notrunc 2>/dev/null
+        idx=$(( idx + 1 ))
+    done
+    # md5 of 4 MiB of 0x5A — the guest reads that region back after failing a
+    # data member.  The host checks the parity member on media against the
+    # expected XOR pattern for this member count.
+    CAP_SECTORS="$(echo "$MKMETA_OUT" | awk -F= '/^capacity_sectors=/ {print $2}')"
+    [ -n "$CAP_SECTORS" ] || { echo "parity-init: no capacity_sectors from the writer" >&2; exit 1; }
+    PARITY_ROW_SECTORS=$(( CHUNK_SECTORS * (MEMBERS - 1) ))
+    INIT_ROWS=$(( (CAP_SECTORS + PARITY_ROW_SECTORS - 1) / PARITY_ROW_SECTORS ))
+    # Wait budget from the row count, the guest's 20 ms per-row delay and a
+    # generous I/O margin (slow TCG, large chunk-index choices).
+    PARITY_INIT_WAIT_S=$(( INIT_ROWS * 20 / 1000 + 240 ))
+    PARITY_INIT_MD5="$(python3 -c "import hashlib; print(hashlib.md5(b'\\x5a'*(4*1024*1024)).hexdigest())")"
+    if [ $(( (MEMBERS - 1) % 2 )) -ne 0 ]; then
+        PARITY_BYTE=0x5a
+    else
+        PARITY_BYTE=0x00
+    fi
+    PARITY_EXPECT_MD5="$(python3 -c "import hashlib,sys; b=int(sys.argv[1],0); print(hashlib.md5(bytes([b])*(4*1024*1024)).hexdigest())" "$PARITY_BYTE")"
+fi
+
 # ----------------------------------------------------------------------------
 # 3. Busybox initramfs: /init + the module.
 # ----------------------------------------------------------------------------
@@ -319,7 +379,7 @@ timeout --foreground "${RCRAID_QEMU_TIMEOUT:-300}" qemu-system-x86_64 \
     -M q35 -m 2048 -smp 4 "${ACCEL_ARGS[@]}" \
     -kernel "$KERNEL" \
     -initrd "$WORKDIR/initramfs.gz" \
-    -append "console=ttyS0 rdinit=/init expected_sectors=$EXPECTED_SECTORS expected_level=$LEVEL fail_member=$FAIL_MEMBER degraded_boot=$OMIT_MEMBER parity_write_test=$PARITY_WRITES parity_row_kib=$PARITY_ROW_KIB api_members=$MEMBERS prp_chunk_bytes=$PRP_CHUNK_BYTES prp_cols=$PRP_COLS panic=-1" \
+    -append "console=ttyS0 rdinit=/init expected_sectors=$EXPECTED_SECTORS expected_level=$LEVEL fail_member=$FAIL_MEMBER degraded_boot=$OMIT_MEMBER parity_write_test=$PARITY_WRITES parity_row_kib=$PARITY_ROW_KIB parity_init_test=$PARITY_INIT parity_init_md5=$PARITY_INIT_MD5 parity_init_wait_s=$PARITY_INIT_WAIT_S api_members=$MEMBERS prp_chunk_bytes=$PRP_CHUNK_BYTES prp_cols=$PRP_COLS panic=-1" \
     "${DRIVE_ARGS[@]}" \
     -nographic -no-reboot \
     > "$CONSOLE_LOG" 2>&1 || true   # qemu exit code isn't the verdict
@@ -361,6 +421,20 @@ if [ "$verdict_pass" = 1 ]; then
             fi
         done
         echo "==> mirror check: all $MEMBERS member user-data regions identical"
+    fi
+    if [ "$PARITY_INIT" = 1 ]; then
+        UD_SECTORS="$(echo "$MKMETA_OUT" | awk -F= '/^userdata_offset_sectors=/ {print $2}')"
+        PARITY_IMG="${IMAGES[$((MEMBERS - 1))]}"
+        got="$(dd if="$PARITY_IMG" bs=512 \
+            skip=$(( UD_SECTORS + 16 * 2048 )) count=8192 2>/dev/null \
+            | md5sum | cut -d' ' -f1)"
+        if [ "$got" != "$PARITY_EXPECT_MD5" ]; then
+            echo "==> FAIL — parity member user data at 16 MiB is not the initialised XOR pattern (got $got, want $PARITY_EXPECT_MD5)"
+            trap - EXIT
+            echo "==> artifacts kept in $WORKDIR"
+            exit 1
+        fi
+        echo "==> parity member holds the initialised parity pattern on media"
     fi
     echo "==> PASS"
     grep "rcraid-test:" "$CONSOLE_LOG" | sed 's/^/    /'
