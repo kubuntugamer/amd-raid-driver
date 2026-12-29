@@ -266,14 +266,12 @@ the *target* kernel, and writes a UEFI boot entry (plus an
 don't stick on RAIDXpert firmware).
 
 **5. Reboot.** `sudo reboot` — the system now boots from the array on its
-own. If the first boot misbehaves, hit `e` in GRUB and add
-`rd.driver.blacklist=nvme` to prove the rcraid path, then revert.
-
-> A `blacklist nvme` line in `/etc/modprobe.d` is **not** equivalent: if the
-> initramfs loads `nvme` first, the blacklist never applies and `rc_init`
-> finds no adapters. On a test rig that must keep `nvme` away, also add
-> `install nvme /bin/false`, run `update-initramfs -u`, and `modprobe -r nvme`
-> before binding (issue #15).
+own. If the first boot misbehaves, do **not** add `rd.driver.blacklist=nvme`:
+`rcraid-bind` needs the NVMe namespace to appear (it reads the RAIDCore
+metadata at LBA `0x5000` through `/dev/nvmeXn1`), so hiding `nvme` stops the
+helper from binding the array. Check instead that `rcraid` is in the
+initramfs (`scripts/verify-boot-safety.sh`) and look for the members in
+`dmesg | grep -i rcraid`.
 
 ### 🅑 Mount an array from an existing Linux install (DKMS, persistent)
 
@@ -317,14 +315,17 @@ echo 0000:81:00.0 | sudo tee /sys/bus/pci/drivers/nvme/unbind
 echo 0000:82:00.0 | sudo tee /sys/bus/pci/drivers/nvme/unbind
 
 sudo insmod ./rcraid.ko                 # read-only (safest first run)
-sudo insmod ./rcraid.ko enable_writes=1 # read-write
+# ...or, instead of the line above, load read-write:
+# sudo insmod ./rcraid.ko enable_writes=1
 
 # Confirm it came up:
 sudo dmesg | grep -E 'rcraid|rc_volume' | tail -20
 lsblk /dev/rcraid0
 ```
 
-Then format/mount as any disk, e.g. a fresh whole-disk XFS:
+Then format/mount as any disk, e.g. a fresh whole-disk XFS. This needs the
+writable load (`enable_writes=1`, the alternative above); a read-only load
+is for inspection only:
 
 ```sh
 sudo mkfs.xfs -f -d su=256k,sw=<num_members> /dev/rcraid0
@@ -397,10 +398,10 @@ Full setup, troubleshooting, and the Secure-Boot / signing details are in
   many requests in flight at once (which is what the numbers above measure),
   not from one request fanning out. The fan-out path is wired up but
   unreachable by design — see
-  [`docs/IMPLEMENTATION.MD`](docs/IMPLEMENTATION.MD).
+  [`IMPLEMENTATION.MD`](IMPLEMENTATION.MD).
 
 The prioritized checklist lives in
-[`docs/IMPLEMENTATION.MD`](docs/IMPLEMENTATION.MD).
+[`IMPLEMENTATION.MD`](IMPLEMENTATION.MD).
 
 ---
 
@@ -427,10 +428,10 @@ page-aligned tests can never generate).
 
 | Doc | What's in it |
 |-----|--------------|
-| [`docs/STATUS.md`](docs/STATUS.md) | Current state, implementation history, and the timeout / reset / dead-controller design |
-| [`docs/IMPLEMENTATION.MD`](docs/IMPLEMENTATION.MD) | Prioritized checklist toward a daily-driver release |
-| [`docs/REVERSE_ENGINEERING.md`](docs/REVERSE_ENGINEERING.md) | RE reference — Windows-driver findings, geometry, and remaining unknowns |
-| [`docs/RE_METHODOLOGY.md`](docs/RE_METHODOLOGY.md) | Clean-room process and legal record |
+| [`STATUS.md`](STATUS.md) | Current state, implementation history, and the timeout / reset / dead-controller design |
+| [`IMPLEMENTATION.MD`](IMPLEMENTATION.MD) | Prioritized checklist toward a daily-driver release |
+| [`REVERSE_ENGINEERING.md`](REVERSE_ENGINEERING.md) | RE reference — Windows-driver findings, geometry, and remaining unknowns |
+| [`RE_METHODOLOGY.md`](RE_METHODOLOGY.md) | Clean-room process and legal record |
 
 **Repository layout**
 

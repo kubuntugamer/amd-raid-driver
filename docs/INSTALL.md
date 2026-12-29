@@ -39,18 +39,14 @@ whatever you have on the controller) untouched, and iterate on
 
 ### Boot setup (one-time)
 
-When BIOS is in RAID mode but the kernel has both the AHCI driver and
-this driver compiled in, you want the AHCI driver disabled so it
-doesn't grab the AMD controller before `rcraid.ko` does. Add to the
-kernel command line via GRUB:
+No module blacklist is needed. The driver claims only the AMD RAID NVMe
+function (`1022:b000`); the SATA RAID IDs stay bound to `ahci`. Do **not**
+blacklist `ahci` or `sata_ahci` — that hides any SATA disk on the machine.
+Also do **not** blacklist `nvme`: the driver needs the NVMe namespace to
+read member metadata (it unbinds the AMD device from `nvme`, then takes
+over).
 
-```bash
-sudo sed -i 's/GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"/GRUB_CMDLINE_LINUX_DEFAULT="\1 modprobe.blacklist=ahci,sata_ahci"/' /etc/default/grub
-sudo update-grub
-sudo reboot
-```
-
-After reboot, verify:
+Verify the RAID function is visible:
 
 ```bash
 lspci -nn | grep -iE 'raid|non-volatile'
@@ -456,19 +452,14 @@ owns the RAID and you have nowhere else to boot Linux from.
 1. Download **Kubuntu 24.04 LTS** ISO.
 2. Burn to USB with Rufus (Windows) or `dd` / Ventoy (Linux).
 
-### Modify GRUB on the USB
+### No GRUB edit is needed on the USB
 
-Edit `USB:/boot/grub/grub.cfg` and `USB:/boot/grub/loopback.cfg`. For
-each `linux /casper/vmlinuz …` line, append at the **end**:
-
-```
-modprobe.blacklist=ahci,sata_ahci
-```
-
-This stops the kernel AHCI driver from grabbing the controller while
-the Live USB is booting. **Do not blacklist `nvme`** — this driver
-relies on the kernel `nvme` driver being loaded (it unbinds the AMD
-device from it, then takes over).
+Boot the stock ISO as-is. Do **not** add `modprobe.blacklist=ahci,sata_ahci`:
+the driver claims only `1022:b000` (NVMe) and never competes with `ahci`,
+and blacklisting `ahci` hides any SATA disk on the machine. Also **do not
+blacklist `nvme`** — the kernel `nvme` driver creates the namespace that
+`rcraid-bind` reads the member metadata through; only then does the helper
+unbind the AMD device from `nvme` and hand it to `rcbottom`.
 
 ### Boot and build
 
@@ -516,7 +507,11 @@ the QEMU rig, which is not an install path.
 
 Before handing `rcraid0` over, it checks `/sys/block/rcraid0/ro` and says
 whether the volume is writable for the level it read. A read-only volume
-is a hard stop: RAID 5/6 have no parity write path yet (issue #6), and an
-untrusted geometry forces read-only too — the reason is printed from
-dmesg. Recreate the array as RAID 0 or RAID 1 in the UEFI utility and
-re-run.
+is a hard stop: RAID 6 has no write path, a RAID 5 volume is read-only
+unless loaded with `enable_writes=1 parity_writes=1` (the live installer
+re-loads it with `parity_writes=1` and carries that option into the
+target initramfs; parity outside the regions actually written is still
+uninitialised), and an untrusted geometry forces read-only too — the
+reason is printed from dmesg. If the volume is read-only for any reason
+other than the missing RAID 5 opt-in, recreate the array as RAID 0 or
+RAID 1 in the UEFI utility and re-run.

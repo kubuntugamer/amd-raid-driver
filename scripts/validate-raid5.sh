@@ -3,11 +3,14 @@
 # validate-raid5.sh — read-only RAID 5 certification checks.
 #
 # RUN THIS ON THE ARRAY BOX (the machine with the 1022:B000 controller and a
-# RAIDXpert2-created RAID 5 array), NOT on a development laptop.  RAID 5/6 is
-# assembled READ-ONLY: there is no parity write path and no rebuild.  The
-# on-disk placement is settled against the vendor core (issue #6) but has not
-# been corroborated on vendor-written data.  This script therefore never
-# writes to the array — it verifies that writes are REFUSED.
+# RAIDXpert2-created RAID 5 array), NOT on a development laptop.  A parity
+# volume is read-only unless loaded with enable_writes=1 parity_writes=1;
+# this script checks the default read-only path.  Degraded reads and manual
+# START_RESYNC rebuild are hardware-validated (VALIDATION_RAID5.md,
+# 2026-11-13) but are not exercised here.  The on-disk placement is settled
+# against the vendor core (issue #6) but has not been corroborated on
+# vendor-written data.  This script therefore never writes to the array — it
+# verifies that writes are REFUSED.
 #
 #   sudo ./scripts/validate-raid5.sh
 #   sudo ./scripts/validate-raid5.sh --full-read    # sequential-read the
@@ -189,15 +192,14 @@ hdr "2. Read-only enforcement (writes must be refused)"
 ro="$(blockdev --getro "$DEV" 2>/dev/null || echo '?')"
 if [ "$ro" = 1 ]; then
     ok "block device is read-only (blockdev --getro=1)"
+    if dd if=/dev/zero of="$DEV" bs=4096 count=1 oflag=direct conv=notrunc \
+          status=none 2>/dev/null; then
+        bad "a write to $DEV SUCCEEDED — the read-only contract is broken"
+    else
+        ok "write attempt was refused (expected)"
+    fi
 else
-    bad "block device is NOT read-only (blockdev --getro=$ro)"
-fi
-
-if dd if=/dev/zero of="$DEV" bs=4096 count=1 oflag=direct conv=notrunc \
-      status=none 2>/dev/null; then
-    bad "a write to $DEV SUCCEEDED — the read-only contract is broken"
-else
-    ok "write attempt was refused (expected)"
+    bad "block device is NOT read-only (blockdev --getro=$ro) — skipping the write probe so it cannot overwrite data"
 fi
 
 if dmesg | grep -c 'RAID 5/6 is assembled READ-ONLY' >/dev/null; then
@@ -280,10 +282,12 @@ cat <<'EOF'
     vendor path (RAIDXpert2/Windows driver, or a pre-existing filesystem),
     boot Linux, and read it back through $DEV.  Only that confirms the
     vendor's dedicated-parity map against real firmware.
-  - Parity write path, member rebuild, and degraded reads are NOT implemented:
-    fail_member on a RAID5 member takes the volume to 'failed'; there is no
-    reconstruction path to recover it.  Do not run the RAID10 rebuild steps.
-  - Boot-from-array RAID5 is out of scope until writes exist.
+  - Write path, degraded reads and manual rebuild: a volume loaded with
+    enable_writes=1 parity_writes=1 accepts writes, and degraded reads plus
+    manual AMD_IOCTL_START_RESYNC rebuild are hardware-validated
+    (VALIDATION_RAID5.md, 2026-11-13).  This script does not exercise them;
+    the write hole, parity initialisation, automatic rebuild and
+    boot-from-RAID5 remain open.
 EOF
 
 # ---------------------------------------------------------------- verdict

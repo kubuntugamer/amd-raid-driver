@@ -66,14 +66,20 @@ created, assembled and read on 2026-11-13, but the firmware-array run in
 writes are opt-in with `enable_writes=1 parity_writes=1` — full-row P generation
 and partial-row read-modify-write, QEMU-verified for full-row, in-row,
 chunk-boundary and cross-row writes and hardware-validated on 2026-11-13 on a
-4-member driver-stamped array, with the parity chunk XOR-checked on media; no
-parity rebuild and no write-hole journal. A firmware-created 3-disk RAID 5 was parsed,
+4-member driver-stamped array, with the parity chunk XOR-checked on media.
+Degraded reads and manual parity rebuild (`AMD_IOCTL_START_RESYNC`) were
+hardware-validated on 2026-11-13 on a 4-member driver-stamped array; there
+is no write-hole journal, no parity initialisation, no automatic rebuild,
+and member state is in-memory only. A firmware-created 3-disk RAID 5 was parsed,
 assembled and read on 2026-11-08 — `0x1BF5`, volume `optimal`, reads served,
 forced read-only — but that array no longer exists, so it cannot be re-read;
 the QEMU rig re-verified parity assembly on 2026-11-13 with a 4-member
 synthetic fixture, but that fixture comes from our own encoder, not
 vendor-written media),
-hot-plug/rebuild, SMART pass-through. There is no supported
+SMART pass-through. Hot-plug / drive-failure handling is implemented
+(member removal degrades mirrored levels and rebuilds on return via the
+resync path); a real surprise removal on hardware has not been exercised.
+There is no supported
 Linux-side array create or delete path: lifecycle belongs to the **UEFI
 RAIDXpert2** utility and the driver assembles what firmware wrote. The lab
 metadata writer behind `AMD_IOCTL_CREATE_ARRAY`/`AMD_IOCTL_DELETE_ARRAY`
@@ -510,8 +516,8 @@ Two limits are deliberate and documented:
   `/etc/modprobe.d` does not stop the initramfs from loading `nvme` first, so
   `rc_init` logged `Found 0 adapters`. It needs `install nvme /bin/false` plus
   `update-initramfs -u`, and `modprobe -r nvme` at runtime before binding.
-  The `rd.driver.blacklist=nvme` note in `README.md` now carries the same
-  warning.
+  `README.md` no longer recommends blacklisting `nvme`: `rcraid-bind` needs
+  the NVMe namespace to appear so it can read the member metadata.
 - **Measured read path (issue #14):** 4× Sabrent Rocket Q, firmware RAID 0,
   read-only — 13,276 MiB/s sequential (100.0 % of the four members' raw
   aggregate, 3.8× a single member at QD1) and 1,846,226 IOPS at 4 KiB random
@@ -1279,11 +1285,12 @@ the short view. The original bring-up backlog (interrupt-driven completion,
 per-CPU queues) is done — see "Since done" above. What remains, in rough
 priority:
 
-1. **Metadata writer for RAID10/5/6** — the kernel writer handles 0/1/10 and
-   opt-in RAID 5; the rig's offline encoder (`mkmeta.py`) still writes 0/1 only,
-   so the rig cannot boot a synthetic array at another level. Arrays for real
-   installs are created in the UEFI RAIDXpert2 utility, so no install path
-   waits for this.
+1. **Metadata writer for RAID 6** — the kernel writer handles 0/1/10 and
+   opt-in RAID 5; the rig's offline encoder (`mkmeta.py`) writes RAID 0/1/5/10
+   and the QEMU rig passes synthetic RAID 5 (`raid5-parity-write`) and RAID 10
+   (`raid10-prp-split`) scenarios. RAID 6 metadata is not encoded by either
+   writer. Arrays for real installs are created in the UEFI RAIDXpert2
+   utility, so no install path waits for this.
 2. **RAID10 hardware validation** — RAID0/1/10 dispatch is implemented and
    RAID0/1 are hardware-validated; what remains for RAID10 is the array-box run
    and sign-off in [`VALIDATION_RAID10.md`](VALIDATION_RAID10.md), then promoting
@@ -1648,7 +1655,8 @@ starts at in-page offset 2048`; post-fix:
 
 CI gained `raid0-prp-split` and `raid10-prp-split` scenarios so this cannot
 regress silently. Not covered: no hardware run — the RAID10 hardware runbook
-(`VALIDATION_RAID10.md`) still has an empty results table, and the box
-currently carries the RAID 5 array. 256 KiB chunks on RAID10 cannot reach
+(`VALIDATION_RAID10.md`) has only driver-stamped partial rows (no
+firmware-created array has run), and the box currently carries the RAID 5
+array. 256 KiB chunks on RAID10 cannot reach
 the trap at all (a request is capped at 128 segments = two 256 KiB chunks),
 so the fixture needs `--chunk-index 1`.

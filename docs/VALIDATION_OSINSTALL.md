@@ -157,8 +157,12 @@ Caveats:
   `0000`, so this boot reached the array either by fall-through or by a
   manual selection. Put the array first (`efibootmgr -o`) or remove the USB
   before treating an unattended reboot as tested.
-- Only RAID 0 was run this way on hardware. The RAID 1/10/5 installed roots
-  still have QEMU boots only.
+- Only RAID 0 was run this way on hardware (Kubuntu 26.10 install onto a
+  firmware-created array, then a bare-metal boot with `rcraid` in the
+  initramfs). The RAID 1/10/5 driver-in-initramfs boots in this section are
+  QEMU runs; RAID 1 has a separate earlier hardware-validated install and
+  boot (Kubuntu 24.04 on a 2× T700 BIOS RAID1, see `STATUS.md`, 2026-07-10),
+  and RAID 10/5 have no equivalent bare-metal boot run.
 - The array is firmware-created. A driver-stamped array (`mkmeta.py` in the
   rig) is absent from firmware configuration, so a
   firmware-less boot remains untested and out of scope until the config-ring
