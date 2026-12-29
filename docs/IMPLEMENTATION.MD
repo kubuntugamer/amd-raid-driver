@@ -509,13 +509,6 @@ change the FLUSH fan-out or the per-tag PRP-buffer design:
       completions fall back to the softirq path under load.
       *Touch points:* `rc_nvme_io_queue_irq` in `src/rc_nvme.c`.
 
-- [ ] **NUMA-local tagset** — `rc_volume_tagset.numa_node` is set to
-      `NUMA_NO_NODE`; set it from member 0's PCI device NUMA node (the CPU
-      mapping already uses member 0's MSI-X affinity via
-      `blk_mq_map_hw_queues`). Extends the NUMA-aware placement item above.
-      *Touch points:* `rc_volume_create_disk`, `rc_volume_map_queues` in
-      `src/rc_nvme.c`.
-
 ---
 
 ## 🛰️ Long-horizon phases (0–8)
