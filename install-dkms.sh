@@ -542,111 +542,26 @@ if [ -d /etc/apt/apt.conf.d ]; then
 fi
 
 # ----------------------------------------------------------------------------
-# 5. Persist AMD's documented boot-line module blacklist.
+# 5. Boot-line module blacklist: intentionally none.
 #
-# AMD-RAIDXpert2 User Guide Rev 3.11 (June 2020), "Boot Options": add
-# `modprobe.blacklist=ahci,nvme` to the Linux boot string.  The RAID Bottom
-# presents as class 0x010802, which the kernel nvme driver matches by class,
-# and the SATA variants look like AHCI controllers — both autoload during
-# coldplug, before rcraid's probe can claim the functions.  The udev rule can
-# take a verified member back afterwards; with this, nothing has to.
-#
-# It goes on the kernel command line rather than in modprobe.d because it must
-# be in force before udev coldplug, initramfs included.  A module that step 2
-# could not unload is backing a live device, so it is never blacklisted here.
+# Do not blacklist ahci, sata_ahci or nvme: rcraid-bind reads member metadata
+# through the NVMe namespace supplied by nvme before rebinding 1022:b000 to
+# rcbottom, and ahci is needed for any SATA disk on the machine.  An earlier
+# installer version added modprobe.blacklist=ahci,nvme; warn when that stale
+# entry is still active so the operator can remove it from /etc/default/grub
+# and regenerate GRUB.
 # ----------------------------------------------------------------------------
 
-echo "==> boot-line module blacklist (modprobe.blacklist=ahci,nvme)"
+echo "==> boot-line module blacklist (none: ahci, sata_ahci and nvme stay enabled)"
 
 cmdline_blacklist="$(tr ' ' '\n' < /proc/cmdline \
                      | sed -n 's/^modprobe\.blacklist=//p' | tr ',' '\n')"
-BLACKLIST_MISSING=()
-for mod in ahci nvme; do
-    printf '%s\n' "$cmdline_blacklist" | grep -qx "$mod" \
-        || BLACKLIST_MISSING+=("$mod")
-done
-
-if [ ${#BLACKLIST_MISSING[@]} -eq 0 ]; then
-    echo "    already active on the running kernel"
-else
-    APPLY=()
-    for mod in "${BLACKLIST_MISSING[@]}"; do
-        in_use=0
-        for failed in "${UNLOAD_FAILED[@]}"; do
-            if [ "$failed" = "$mod" ]; then
-                in_use=1
-            fi
-        done
-        if [ "$in_use" = 1 ]; then
-            echo "WARN: not blacklisting $mod — it is in use by a live device," >&2
-            echo "      and removing it from the boot line would break that mount." >&2
-        else
-            APPLY+=("$mod")
-        fi
-    done
-
-    if [ ${#APPLY[@]} -eq 0 ]; then
-        echo "    nothing safe to add"
-    elif [ ! -f /etc/default/grub ]; then
-        echo "WARN: no /etc/default/grub — add this to your boot loader entries:" >&2
-        echo "      modprobe.blacklist=$(IFS=,; echo "${APPLY[*]}")" >&2
-    else
-        GRUB_FILE=/etc/default/grub
-        # Update whichever cmdline variable already carries a blacklist;
-        # otherwise the default one.  Both quote styles are in the wild.
-        target="GRUB_CMDLINE_LINUX_DEFAULT"
-        if grep -qE '^GRUB_CMDLINE_LINUX(_DEFAULT)?=.*modprobe\.blacklist=' "$GRUB_FILE"; then
-            target="$(sed -n \
-                's/^\(GRUB_CMDLINE_LINUX\(_DEFAULT\)\?\)=.*modprobe\.blacklist=.*/\1/p' \
-                "$GRUB_FILE" | head -1)"
-        fi
-        # grep exits 1 when the variable is absent (fresh minimal grub file),
-        # and grep -v exits 1 when the value is nothing but the blacklist —
-        # either would abort the script under pipefail before the edit.
-        line="$(grep -E "^${target}=" "$GRUB_FILE" | head -1 || true)"
-        val="$(printf '%s\n' "$line" | sed -E 's/^[A-Z_]+=//' | tr -d "\"'")"
-        rest="$(printf '%s\n' "$val" | tr ' ' '\n' \
-                | sed -n '/^modprobe\.blacklist=/!p' \
-                | sed '/^$/d' | paste -sd' ' -)"
-        list="$(printf '%s\n' "$val" | tr ' ' '\n' \
-                | sed -n 's/^modprobe\.blacklist=//p' | tr ',' '\n'
-                printf '%s\n' "${APPLY[@]}")"
-        list="$(printf '%s\n' "$list" | sed '/^$/d' | sort -u | paste -sd, -)"
-        new="${rest:+$rest }modprobe.blacklist=$list"
-
-        [ -e "$GRUB_FILE.rcraid.bak" ] || cp -a "$GRUB_FILE" "$GRUB_FILE.rcraid.bak"
-        tmp="$(mktemp)"
-        awk -v t="$target" -v v="$new" '
-            $0 ~ "^" t "=" { print t "=\"" v "\""; seen = 1; next }
-            { print }
-            END { if (!seen) print t "=\"" v "\"" }
-        ' "$GRUB_FILE" > "$tmp"
-        cat "$tmp" > "$GRUB_FILE"
-        rm -f "$tmp"
-        echo "    $target=\"$new\"  (backup: $GRUB_FILE.rcraid.bak)"
-
-        if command -v update-grub >/dev/null 2>&1; then
-            if ! update-grub 2>&1 | sed 's/^/    /'; then
-                echo "ERROR: update-grub failed — the running kernel keeps its" >&2
-                echo "       cmdline, but the next boot may lack the blacklist." >&2
-                exit 1
-            fi
-        elif command -v grub2-mkconfig >/dev/null 2>&1 && [ -d /boot/grub2 ]; then
-            if ! grub2-mkconfig -o /boot/grub2/grub.cfg 2>&1 | sed 's/^/    /'; then
-                echo "ERROR: grub2-mkconfig failed — see above." >&2
-                exit 1
-            fi
-        elif command -v grub-mkconfig >/dev/null 2>&1 && [ -d /boot/grub ]; then
-            if ! grub-mkconfig -o /boot/grub/grub.cfg 2>&1 | sed 's/^/    /'; then
-                echo "ERROR: grub-mkconfig failed — see above." >&2
-                exit 1
-            fi
-        else
-            echo "WARN: no Grub configuration tool found — run your boot loader's" >&2
-            echo "      generator by hand so the new command line is picked up." >&2
-        fi
+for mod in ahci sata_ahci nvme; do
+    if printf '%s\n' "$cmdline_blacklist" | grep -qx "$mod"; then
+        echo "WARN: $mod is blacklisted on the running kernel; remove it from" >&2
+        echo "      modprobe.blacklist in /etc/default/grub and regenerate GRUB." >&2
     fi
-fi
+done
 echo
 
 # ----------------------------------------------------------------------------

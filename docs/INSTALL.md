@@ -46,6 +46,11 @@ Also do **not** blacklist `nvme`: the driver needs the NVMe namespace to
 read member metadata (it unbinds the AMD device from `nvme`, then takes
 over).
 
+If you followed an earlier version of this guide that added
+`modprobe.blacklist=ahci,sata_ahci` (or `ahci,nvme`) to GRUB, remove that
+entry from `/etc/default/grub` and regenerate GRUB (`sudo update-grub`) so
+SATA disks and NVMe namespaces stay available.
+
 Verify the RAID function is visible:
 
 ```bash

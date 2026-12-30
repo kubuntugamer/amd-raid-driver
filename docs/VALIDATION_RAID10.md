@@ -231,6 +231,9 @@ fatal whole-pair test above, reload the driver first with `enable_writes=1`
 (see step 3) — only on a disposable array or when no writes occurred while a
 copy was failed.
 
+- [ ] After the reload, fail exactly one copy of one pair:
+      `echo <slot> | sudo tee /sys/block/rcraid0/rcraid/fail_member`
+- [ ] `state` → `degraded`; `members` shows `<slot>` `failed`.
 - [ ] Reset a failed copy:
       `echo 1 | sudo tee /sys/bus/pci/devices/<bdf>/rcraid/reset`
 - [ ] It returns `needs-resync`; the engine rebuilds it **from its pair
