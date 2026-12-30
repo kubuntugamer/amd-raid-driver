@@ -192,9 +192,10 @@ enum rc_parity_init_state {
 	RC_PARITY_INIT_FAILED,
 };
 static struct task_struct *rc_volume_parity_init_thread;	/* under rc_volume_lock */
-/* Serializes stop callers: the pointer is cleared before kthread_stop()
- * waits, so a second stopper (another member removal or teardown) must not
- * return while the first is still joining the worker. */
+/* Serializes stop and resume: the pointer is cleared before kthread_stop()
+ * waits, so neither a second stopper (another member removal or teardown) nor
+ * a PM resume can start a replacement while the first stop is still joining
+ * the worker. */
 static DEFINE_MUTEX(rc_volume_parity_init_stop_lock);
 static atomic_t rc_volume_parity_init_state = ATOMIC_INIT(RC_PARITY_INIT_NONE);
 static atomic64_t rc_volume_parity_init_cursor; /* logical sectors done */
@@ -475,6 +476,14 @@ static unsigned int rc_volume_parity_init_delay_ms;
 module_param_named(parity_init_delay_ms, rc_volume_parity_init_delay_ms, uint, 0644);
 MODULE_PARM_DESC(parity_init_delay_ms,
 		 "Delay in ms between RAID 5 parity-initialisation rows (0 = full speed).");
+
+/* Test barrier for the QEMU rig: when non-zero, the parity-initialisation
+ * worker waits before its first row until this is cleared, so the guest can
+ * check the read-only and write-refusal state without a timing race. */
+static unsigned int rc_volume_parity_init_hold;
+module_param_named(parity_init_hold, rc_volume_parity_init_hold, uint, 0644);
+MODULE_PARM_DESC(parity_init_hold,
+		 "If non-zero, hold RAID 5 parity initialisation before its first row until cleared (QEMU rig, default 0).");
 
 /* Metadata write probe.  Off by default; the QEMU rig turns it on.  When
  * set, the driver rewrites a member's RC_MetaData block at LBA 0x5000
@@ -4630,6 +4639,14 @@ static int rc_volume_parity_init_fn(void *arg)
 	}
 	rows = total / row_sectors;
 
+	while (READ_ONCE(rc_volume_parity_init_hold)) {
+		if (kthread_should_stop()) {
+			ret = -ENODEV;
+			goto out;
+		}
+		msleep(10);
+	}
+
 	for (row = 0; row < rows; ) {
 		const u64 data_lba = row * chunk;
 		u32 live;
@@ -4831,6 +4848,7 @@ static void rc_volume_parity_init_resume(void)
 {
 	int i;
 
+	mutex_lock(&rc_volume_parity_init_stop_lock);
 	mutex_lock(&rc_volume_lock);
 	if (atomic_read(&rc_volume_parity_init_state) !=
 		    RC_PARITY_INIT_RUNNING ||
@@ -4842,6 +4860,7 @@ static void rc_volume_parity_init_resume(void)
 		struct rc_adapter *a = rc_volume_members[i];
 
 		if (a && (READ_ONCE(a->ctx.nvme.dead) ||
+			  READ_ONCE(a->ctx.nvme.pm_suspend_active) ||
 			  a->ctx.nvme.pm_frozen_disk))
 			goto out;
 	}
@@ -4851,6 +4870,7 @@ static void rc_volume_parity_init_resume(void)
 	rc_volume_parity_init_start(rc_volume_parity_init_total);
 out:
 	mutex_unlock(&rc_volume_lock);
+	mutex_unlock(&rc_volume_parity_init_stop_lock);
 }
 
 /* Reconstruct one missing chunk into rc_volume_rmw[target].va.
@@ -5190,6 +5210,9 @@ static blk_status_t rc_volume_parity_rmw_write(struct request *req,
 			}
 		}
 
+		/* This row's data and parity are both updated; a later row's
+		 * failure must not invalidate this row's consistent parity. */
+		write_started = false;
 		cur += nsec;
 		remaining -= nsec;
 	}
@@ -10647,6 +10670,8 @@ int rc_nvme_pm_suspend_adapter(struct rc_adapter *adapter)
 		  "rc_nvme_pm_suspend_adapter: %s quiescing for S3/S4\n",
 		  pci_name(adapter->pdev));
 
+	WRITE_ONCE(nvme->pm_suspend_active, true);
+
 	/* Stop a RAID 5 parity-initialisation pass before the controller is
 	 * disabled; its synchronous commands bypass blk-mq and would time
 	 * out against a quiesced device.  Resume restarts it from row zero. */
@@ -10756,6 +10781,7 @@ int rc_nvme_pm_suspend_adapter(struct rc_adapter *adapter)
 			put_device(disk_to_dev(nvme->pm_frozen_disk));
 			nvme->pm_frozen_disk = NULL;
 		}
+		WRITE_ONCE(nvme->pm_suspend_active, false);
 		rc_volume_parity_init_resume();
 		return ret;
 	}
@@ -10798,6 +10824,7 @@ int rc_nvme_pm_resume_adapter(struct rc_adapter *adapter)
 		put_device(disk_to_dev(nvme->pm_frozen_disk));
 		nvme->pm_frozen_disk = NULL;
 	}
+	WRITE_ONCE(nvme->pm_suspend_active, false);
 	rc_volume_parity_init_resume();
 	return ret;
 }

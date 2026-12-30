@@ -113,9 +113,11 @@ has not been hardware-validated yet.
 
 ## Parity initialisation — 2026-12-29 (QEMU only, hardware run owed)
 
-Before this change parity was never written on media: unwritten rows held
-whatever bytes the members carried, so a partial-row RMW could XOR against
-stale parity and a degraded read of that row returned wrong data. Now, when a
+Before this change parity was not initialised for previously unwritten rows:
+they held whatever bytes the members carried, so a partial-row RMW could XOR
+against stale parity and a degraded read of that row returned wrong data.
+(The 2026-11-13 hardware write run wrote parity only for the rows it wrote.)
+Now, when a
 RAID 5 volume assembles with `enable_writes=1 parity_writes=1`, a background
 kthread walks every user-data row and writes `P = XOR(data chunks)` to the
 dedicated parity member (`N-1`), then flushes it. The disk stays read-only
@@ -125,7 +127,8 @@ progress in `/sys/block/rcraid0/rcraid/state` (`initialising` → `optimal`, or
 `init-failed`), `/sys/block/rcraid0/rcraid/parity_init`
 (`initialising <done>/<total> <pct>%`, `done`, `failed <err>`, `none`) and
 debugfs `rcraid/volume` (`parity_init:` line). `parity_init_delay_ms`
-(module parameter) throttles the pass.
+(module parameter) throttles the pass; the test-only `parity_init_hold`
+parameter holds it before the first row for the QEMU rig.
 
 QEMU rig check (passes 2026-12-29):
 
@@ -148,10 +151,12 @@ pass in front.
 A system suspend stops the pass before the controller is quiesced and the last
 resume restarts it from row zero.
 
-Still to do on hardware: run the same sequence on the array box (stale user
-data, wait for init, fail a member, degraded readback) and record it in the
-results table. On large arrays the pass reads every data chunk and writes
-every parity chunk once, so the first write waits for a full-volume pass.
+Hardware validation of this sequence is deferred: it needs a scratch array
+(stale user data, wait for init, fail a member, degraded readback) run by an
+external operator, not the live array box. Record the results in the table
+when that run happens. On large arrays the pass reads every data chunk and
+writes every parity chunk once, so the first write waits for a full-volume
+pass.
 
 ## Fast path — one command
 
@@ -196,9 +201,10 @@ read-only; `enable_writes=1` alone is not enough.
 **`fail_member` is supported on RAID 5 for one member.** The volume reports
 `degraded` and refuses writes; surviving data members remain directly
 readable, but reads of the missing member reconstruct from parity only when
-parity is valid. A second failed member is fatal. Trigger a rebuild with
-`AMD_IOCTL_START_RESYNC` once parity initialisation is done and the member is
-usable again; rebuild is refused while initialisation is running or failed.
+parity is valid. While initialisation is running or has failed, missing-member
+reads return `EIO` and rebuild is refused. A second failed member is fatal.
+Trigger a rebuild with `AMD_IOCTL_START_RESYNC` once parity initialisation is
+done and the member is usable again.
 
 ## 0. Trust gate
 

@@ -125,8 +125,9 @@ MODARGS="enable_writes=1 allow_foreign_nvme=1 meta_write_probe=1 meta_write_prob
 if [ "$parity_write_test" = "1" ] || [ "$parity_init_test" = "1" ]; then
     MODARGS="$MODARGS parity_writes=1"
 fi
-# Slow the parity-initialisation pass so the read-only phase is observable.
-[ "$parity_init_test" = "1" ] && MODARGS="$MODARGS parity_init_delay_ms=20"
+# Hold the parity-initialisation pass at row zero until the read-only and
+# write-refusal checks below release it; no timing race.
+[ "$parity_init_test" = "1" ] && MODARGS="$MODARGS parity_init_hold=1"
 
 echo "rcraid-test: loading rcraid.ko ($MODARGS)"
 insmod /rcraid.ko $MODARGS || fail "insmod rcraid.ko"
@@ -220,6 +221,10 @@ if [ "$expected_level" = "raid5" ]; then
             fail "write succeeded while parity initialisation was pending"
         fi
         echo "rcraid-test: writes refused while parity initialisation runs (state=$(cat $SYSV/state), ro=1)"
+
+        echo 0 > /sys/module/rcraid/parameters/parity_init_hold \
+            || fail "could not release parity initialisation hold"
+        echo "rcraid-test: released parity initialisation hold"
 
         echo "rcraid-test: waiting for parity initialisation to complete"
         mark "waiting for parity init"

@@ -420,6 +420,10 @@ struct rc_nvme_state {
     // hooks, which the PM core serializes per device.
     struct gendisk   *pm_frozen_disk;
     unsigned int      pm_freeze_memflags;
+    // Set from .suspend entry until the matching .resume (or suspend failure
+    // rollback) finishes.  Keeps a rollback on another member from restarting
+    // parity initialisation while this adapter is still quiescing.
+    bool              pm_suspend_active;
 
     // This adapter's slot in rc_volume_members[], or -1 when not a
     // registered member.  Cached here so the per-queue ISR can attribute

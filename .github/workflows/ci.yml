@@ -205,10 +205,12 @@ jobs:
           # read-modify-write.  The guest helper verifies every byte.
           - { scenario: raid5-parity-write, level: raid5,
               extra: "--members 4 --parity-writes" }
-          # RAID 5 parity initialisation: members carry stale 0x5A user data,
-          # writes are refused (read-only) until the driver builds
-          # P = XOR(data) over every row, then a data member is failed and a
-          # degraded read of the original bytes must match.
+          # RAID 5 parity initialisation: members carry member/row/byte-varying
+          # stale user data and stale parity, writes are refused (read-only)
+          # until the driver builds P = XOR(data) over every row, then a data
+          # member is failed and a degraded read of the original bytes must
+          # match.  --parity-init implies --parity-writes; the guest loads
+          # enable_writes=1 parity_writes=1.
           - { scenario: raid5-parity-init, level: raid5,
               extra: "--members 4 --size-mib 640 --parity-init" }
           # Fan-out with a mid-page non-first SG entry (issue #20): the
