@@ -888,6 +888,12 @@ struct rc_raidcore_md {
  * so a misbehaving device doesn't hang module init forever. */
 #define RC_NVME_ADMIN_TIMEOUT_MS	2000
 
+/* FLUSH waits for the device to move cached writes to media.  After a large
+ * write pass (parity initialisation writes hundreds of MiB) that can take
+ * far longer than an ordinary command, and a sync-command timeout quiesces
+ * the controller, so FLUSH gets its own generous bound. */
+#define RC_NVME_FLUSH_TIMEOUT_MS	30000
+
 /* NVMe Submission Queue Entry (NVMe 1.4 figure 105). Exactly 64 bytes. */
 struct rc_nvme_sqe {
 	u8	opc;

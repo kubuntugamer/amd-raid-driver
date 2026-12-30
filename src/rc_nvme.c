@@ -2026,8 +2026,9 @@ static void rc_nvme_schedule_auto_reset(struct rc_adapter *adapter);
  * The old lock-free version snapshotted the CQ slot and raced the ISR:
  * the ISR ate the CQE ("unknown CID=0"), this helper timed out, and the
  * member dropped to the legacy fallback mid-reload (seen on CI). */
-static int rc_nvme_io_cmd_sync(struct rc_adapter *adapter,
-			       struct rc_nvme_sqe *cmd)
+static int rc_nvme_io_cmd_sync_timeout(struct rc_adapter *adapter,
+				       struct rc_nvme_sqe *cmd,
+				       unsigned int timeout_ms)
 {
 	struct rc_nvme_state *nvme = &adapter->ctx.nvme;
 	struct rc_nvme_io_queue *q;
@@ -2081,7 +2082,7 @@ static int rc_nvme_io_cmd_sync(struct rc_adapter *adapter,
 
 	rc_nvme_io_submit(q, cmd);
 
-	deadline = jiffies + msecs_to_jiffies(RC_NVME_ADMIN_TIMEOUT_MS);
+	deadline = jiffies + msecs_to_jiffies(timeout_ms);
 	while (!done && time_before(jiffies, deadline)) {
 		long left = deadline - jiffies;
 		long tick = min_t(long, left, max_t(long, 1, msecs_to_jiffies(1)));
@@ -2171,6 +2172,13 @@ static int rc_nvme_io_cmd_sync(struct rc_adapter *adapter,
 	return 0;
 }
 
+static int rc_nvme_io_cmd_sync(struct rc_adapter *adapter,
+			       struct rc_nvme_sqe *cmd)
+{
+	return rc_nvme_io_cmd_sync_timeout(adapter, cmd,
+					   RC_NVME_ADMIN_TIMEOUT_MS);
+}
+
 /* Forward decls — defined below. */
 static int rc_nvme_read_lba(struct rc_adapter *adapter, u64 slba,
 			    u16 nlb_zbased, dma_addr_t buf_dma);
@@ -2257,7 +2265,9 @@ static int rc_nvme_write_lba(struct rc_adapter *adapter, u64 slba,
 
 /* NVMe FLUSH (opcode 0x00): push the writes above to media before the
  * read-back, so a verified probe means verified on the medium and not
- * just in the controller's write cache. */
+ * just in the controller's write cache.  Uses the longer flush timeout:
+ * parity initialisation flushes after writing hundreds of MiB, and a
+ * false timeout would quiesce the controller and fail the volume. */
 static int rc_nvme_flush(struct rc_adapter *adapter)
 {
 	struct rc_nvme_sqe cmd;
@@ -2265,7 +2275,8 @@ static int rc_nvme_flush(struct rc_adapter *adapter)
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.opc  = RC_NVME_NVM_OP_FLUSH;
 	cmd.nsid = cpu_to_le32(1);
-	return rc_nvme_io_cmd_sync(adapter, &cmd);
+	return rc_nvme_io_cmd_sync_timeout(adapter, &cmd,
+					   RC_NVME_FLUSH_TIMEOUT_MS);
 }
 
 /* Write one sector, flush, read it back and compare.  Every step is
