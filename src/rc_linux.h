@@ -662,11 +662,22 @@ void rc_config_cleanup(void);
 #define RC_NVME_ADMIN_OP_ABORT		0x08
 #define RC_NVME_ADMIN_OP_SET_FEATURES	0x09
 
-/* Get Log Page SMART/Health Information log (LID 02h): 512 bytes,
- * Composite Temperature at byte offset 1 (u16 little-endian, Kelvin). */
+/* Get Log Page SMART/Health Information log (LID 02h): 512 bytes.
+ * Multi-byte fields are little-endian; unless noted, counters are
+ * 128-bit unsigned integers. */
 #define RC_NVME_LOG_PAGE_SMART		0x02
 #define RC_NVME_LOG_SMART_BYTES		512
-#define RC_NVME_LOG_SMART_TEMP_OFF	1
+#define RC_NVME_LOG_SMART_CRIT_WARN_OFF		0	/* u8, bit flags */
+#define RC_NVME_LOG_SMART_TEMP_OFF		1	/* u16, Kelvin */
+#define RC_NVME_LOG_SMART_AVAIL_SPARE_OFF	3	/* u8, percent */
+#define RC_NVME_LOG_SMART_AVAIL_SPARE_THRESH_OFF 4	/* u8, percent */
+#define RC_NVME_LOG_SMART_PCT_USED_OFF		5	/* u8, percent */
+#define RC_NVME_LOG_SMART_DATA_READ_OFF		32	/* u128, 512,000-byte units */
+#define RC_NVME_LOG_SMART_DATA_WRITTEN_OFF	48	/* u128, 512,000-byte units */
+#define RC_NVME_LOG_SMART_POWER_CYCLES_OFF	112	/* u128, count */
+#define RC_NVME_LOG_SMART_POWER_ON_HOURS_OFF	128	/* u128, hours */
+#define RC_NVME_LOG_SMART_UNSAFE_SHUTDOWNS_OFF	144	/* u128, count */
+#define RC_NVME_LOG_SMART_MEDIA_ERRORS_OFF	160	/* u128, count */
 
 /* Feature IDs for Set Features (CDW10[7:0]). */
 #define RC_NVME_FID_VOLATILE_WRITE_CACHE 0x06	/* CDW11 bit0 = WCE */
@@ -1001,6 +1012,7 @@ void         rc_nvme_early_init(struct rc_adapter *adapter);
 int          rc_nvme_init_controller(struct rc_adapter *adapter);
 void         rc_nvme_cleanup_controller(struct rc_adapter *adapter);
 int          rc_nvme_reset_controller(struct rc_adapter *adapter);
+int          rc_nvme_read_smart_log(struct rc_adapter *adapter, u8 *log);
 int          rc_nvme_read_composite_temp(struct rc_adapter *adapter,
 					   int *millidegc);
 int          rc_nvme_pm_suspend_adapter(struct rc_adapter *adapter);

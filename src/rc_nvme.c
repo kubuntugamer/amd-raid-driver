@@ -1418,28 +1418,26 @@ static bool rc_nvme_admin_dma_retain(struct rc_adapter *adapter, int ret)
 	return true;
 }
 
-/* Read the drive's Composite Temperature from NVMe Admin Get Log Page
- * 0x02 (SMART / Health Information).  The 512-byte log is fetched via the
- * adapter's admin queue into a DMA-coherent buffer; bytes 1:2 hold the
- * temperature in Kelvin (u16, little-endian), 0 = not reported.
+/* Fetch the 512-byte NVMe SMART / Health Information log (LID 0x02) via
+ * the adapter's admin queue and copy it to the caller's buffer (which must
+ * be at least RC_NVME_LOG_SMART_BYTES bytes).  Process context only (takes
+ * admin_mutex and may sleep).
  *
- * Returns 0 and stores millidegrees Celsius in *millidegc, or a negative
- * errno (-EOPNOTSUPP for a non-NVMe adapter, -ENODEV when the controller
- * is dead or the admin queues are not allocated, -ENODATA when the log
- * reports temperature 0, -EIO on admin-command failure).  Process context
- * only (takes admin_mutex and may sleep).
+ * Returns 0 on success, or a negative errno (-EOPNOTSUPP for a non-NVMe
+ * adapter, -ENODEV when the controller is dead or the admin queues are not
+ * allocated, -ENOMEM when the DMA buffer cannot be allocated, -EIO on
+ * admin-command failure).
  */
-int rc_nvme_read_composite_temp(struct rc_adapter *adapter, int *millidegc)
+int rc_nvme_read_smart_log(struct rc_adapter *adapter, u8 *log)
 {
 	struct rc_nvme_state *nvme;
 	struct device *dev;
 	struct rc_nvme_sqe cmd = {};
 	void *buf;
 	dma_addr_t buf_dma;
-	u16 kelvin;
 	int ret;
 
-	if (!adapter || !millidegc)
+	if (!adapter || !log)
 		return -EINVAL;
 	if (adapter->ctx.ctrl_mode != RC_CTRL_MODE_NVME)
 		return -EOPNOTSUPP;
@@ -1472,21 +1470,41 @@ int rc_nvme_read_composite_temp(struct rc_adapter *adapter, int *millidegc)
 	if (ret)
 		goto out_free;
 
-	kelvin = le16_to_cpup((const __le16 *)((const u8 *)buf +
-						RC_NVME_LOG_SMART_TEMP_OFF));
-	if (!kelvin) {
-		ret = -ENODATA;
-		goto out_free;
-	}
-
-	/* 0 degC = 273.15 K = 273150 mdegC. */
-	*millidegc = (int)kelvin * 1000 - 273150;
+	memcpy(log, buf, RC_NVME_LOG_SMART_BYTES);
 	ret = 0;
 
 out_free:
 	if (!rc_nvme_admin_dma_retain(adapter, ret))
 		dma_free_coherent(dev, RC_NVME_LOG_SMART_BYTES, buf, buf_dma);
 	return ret;
+}
+
+/* Read the drive's Composite Temperature from the SMART / Health log.
+ * Bytes 1:2 hold the temperature in Kelvin (u16, little-endian), 0 = not
+ * reported.  Returns 0 and stores millidegrees Celsius in *millidegc, or a
+ * negative errno (-ENODATA when the log reports temperature 0; errors from
+ * rc_nvme_read_smart_log otherwise).  Process context only.
+ */
+int rc_nvme_read_composite_temp(struct rc_adapter *adapter, int *millidegc)
+{
+	u8 log[RC_NVME_LOG_SMART_BYTES];
+	u16 kelvin;
+	int ret;
+
+	if (!adapter || !millidegc)
+		return -EINVAL;
+
+	ret = rc_nvme_read_smart_log(adapter, log);
+	if (ret)
+		return ret;
+
+	kelvin = le16_to_cpup((const __le16 *)(log + RC_NVME_LOG_SMART_TEMP_OFF));
+	if (!kelvin)
+		return -ENODATA;
+
+	/* 0 degC = 273.15 K = 273150 mdegC. */
+	*millidegc = (int)kelvin * 1000 - 273150;
+	return 0;
 }
 
 /* Submit a single Identify Controller (CNS=01h) admin command, poll for
