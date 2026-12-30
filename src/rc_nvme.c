@@ -4891,14 +4891,34 @@ static void rc_volume_parity_init_resume(void)
 	    rc_volume_tearing_down || rc_volume_parity_init_thread ||
 	    !rc_volume_disk || !rc_volume_parity_init_total)
 		goto out;
+	/* Wait while any member is still suspended: a member not yet resumed
+	 * may become usable again when its own resume runs. */
 	for (i = 0; i < rc_volume_member_count && i < RC_VOLUME_MAX_MEMBERS;
 	     i++) {
 		struct rc_adapter *a = rc_volume_members[i];
 
-		if (a && (READ_ONCE(a->ctx.nvme.dead) ||
-			  READ_ONCE(a->ctx.nvme.pm_suspend_active) ||
+		if (a && (READ_ONCE(a->ctx.nvme.pm_suspend_active) ||
 			  a->ctx.nvme.pm_frozen_disk))
 			goto out;
+	}
+	/* Every member has resumed.  A member still marked dead failed its
+	 * resume reset, so the stopped pass cannot be restarted: publish a
+	 * terminal failure instead of leaving parity_init stuck at
+	 * "initialising" with no worker.  The volume stays read-only until
+	 * reassembly. */
+	for (i = 0; i < rc_volume_member_count && i < RC_VOLUME_MAX_MEMBERS;
+	     i++) {
+		struct rc_adapter *a = rc_volume_members[i];
+
+		if (a && READ_ONCE(a->ctx.nvme.dead)) {
+			rc_volume_parity_init_error = -EIO;
+			atomic_set(&rc_volume_parity_init_state,
+				  RC_PARITY_INIT_FAILED);
+			rc_printk(RC_ERROR,
+				  "rc_volume_parity_init: member %d did not recover after resume — parity initialisation FAILED; volume stays READ-ONLY\n",
+				  i);
+			goto out;
+		}
 	}
 	rc_printk(RC_NOTE,
 		  "rc_volume_parity_init: restarting after resume — %llu logical sectors\n",

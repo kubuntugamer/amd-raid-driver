@@ -143,11 +143,12 @@ row-dependent pattern that is not the XOR of the data chunks. The guest
 asserts `state=initialising`, `ro=1` and that a write fails; waits for
 `parity_init=done` and `ro=0`; runs the full-row/RMW write test; then fails
 data member 0 and checks that a degraded read of an untouched 4 MiB region
-returns the original volume bytes (md5). The host then reads every
+returns the original volume bytes (md5). The write test starts at row 1, so
+row 0 still holds the parity the pass wrote. The host then reads every
 initialised row from all member images, XORs the data chunks and checks
-that the parity member matches, including the rows modified by the write
-test. The existing `raid5-parity-write` scenario still passes with the init
-pass in front.
+that the parity member matches; a pass that skipped row 0 fails there. The
+existing `raid5-parity-write` scenario still passes with the init pass in
+front.
 A system suspend stops the pass before the controller is quiesced and the last
 resume restarts it from row zero.
 
@@ -204,9 +205,17 @@ readable, but reads of the missing member reconstruct from parity only when
 parity is valid. While initialisation is running or has failed, missing-member
 reads return `EIO` and rebuild is refused. A second failed member is fatal.
 Trigger a rebuild with `AMD_IOCTL_START_RESYNC` once the member is usable again
-and parity is valid: when initialisation is `done`, or when it is `none` (the
-default read-only configuration, whose parity is the existing firmware data).
-Rebuild is refused while initialisation is `running` or `failed`.
+and parity is valid. Rebuild is refused while initialisation is `running` or
+`failed`.
+
+`parity_init` showing `none` means no initialisation pass ran. It does **not**
+by itself prove parity is valid: it is the state of a firmware-created array
+whose parity is independently known to be good, but also of a driver-created
+array (`parity_create=1`) whose parity has never been built, and of a
+reassembly after an interrupted pass. Rebuild after `done` is safe. Rebuild
+after `none` is safe only for a firmware-created array whose parity is known
+to be valid; on a driver-created array or after an interrupted pass, run a
+`parity_writes=1` pass to `done` first.
 
 ## 0. Trust gate
 

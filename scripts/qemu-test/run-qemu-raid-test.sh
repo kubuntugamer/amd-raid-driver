@@ -486,6 +486,9 @@ if [ "$verdict_pass" = 1 ]; then
     fi
     if [ "$PARITY_INIT" = 1 ]; then
         UD_SECTORS="$(echo "$MKMETA_OUT" | awk -F= '/^userdata_offset_sectors=/ {print $2}')"
+        # The guest's write test starts at row 1, so row 0 still holds the
+        # parity the initialisation pass wrote, not one the write test
+        # regenerated.  Every row is checked, row 0 included.
         if ! python3 - "$UD_SECTORS" "$INIT_ROWS" "$CHUNK_SECTORS" "$MEMBERS" "${IMAGES[@]}" <<'PY'
 import sys
 ud = int(sys.argv[1])

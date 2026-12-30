@@ -245,7 +245,9 @@ if [ "$expected_level" = "raid5" ]; then
         echo "rcraid-test: parity initialisation complete, writes enabled"
 
         [ "$parity_row_kib" -gt 0 ] || fail "no parity_row_kib= on kernel cmdline"
-        /rcparitytest /dev/rcraid0 $((parity_row_kib * 1024)) \
+        # Start at row 1 so row 0 keeps the parity the initialisation pass
+        # wrote; the host verifies row 0 on media after the VM exits.
+        /rcparitytest /dev/rcraid0 $((parity_row_kib * 1024)) 1 \
             || fail "RAID5 write test after parity initialisation"
         echo "rcraid-test: full-row + RMW writes ok after parity init"
 
