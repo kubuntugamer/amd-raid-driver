@@ -293,12 +293,22 @@ for p in /dev/rcraid0p*; do
 done
 [ -n "$root" ] || { echo "ERROR: no /dev/rcraid0p* partition holds /etc/os-release; not continuing" >&2; exit 1; }
 
-# Copy the verifier into the target so it is there after boot, then run it.
+# Copy the verifier into the target so it is there after boot, then unmount it.
 sudo mkdir -p /mnt/usr/local/sbin
 sudo install -m 0755 scripts/verify-boot-safety.sh \
     /mnt/usr/local/sbin/rcraid-verify-boot-safety
-for d in dev proc sys; do sudo mount --bind /$d /mnt/$d; done
-sudo chroot /mnt /usr/local/sbin/rcraid-verify-boot-safety
+sudo umount /mnt
+
+# Run the verifier in a private mount namespace, so its temporary mounts are
+# gone when it exits or fails and /mnt is free for the next run or the installer.
+sudo unshare -m sh -c '
+set -eu
+mount --make-rprivate /
+trap "umount -R /mnt 2>/dev/null || true" EXIT
+mount "$1" /mnt
+for d in dev proc sys; do mount --bind /$d /mnt/$d; done
+chroot /mnt /usr/local/sbin/rcraid-verify-boot-safety
+' _ "$root"
 ```
 
 `install-livecd.sh` does not copy this checkout or the script to the target,
@@ -307,7 +317,7 @@ Once it boots, run `/usr/local/sbin/rcraid-verify-boot-safety` there before
 every reboot after a kernel update. If you skipped the copy, run the script
 from any checkout of this repository on the installed system instead.
 
-Then `sudo reboot` — the system now boots from the array on its own. If the
+Fix every failure the verifier reports, then rerun it in the same chroot until it passes; do not reboot after a failure. Then `sudo reboot` — the system now boots from the array on its own. If the
 first boot misbehaves, do **not** add `rd.driver.blacklist=nvme`:
 `rcraid-bind` needs the NVMe namespace to appear (it reads the RAIDCore
 metadata at LBA `0x5000` through `/dev/nvmeXn1`), so hiding `nvme` stops the
