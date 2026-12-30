@@ -266,20 +266,86 @@ the *target* kernel, and writes a UEFI boot entry (plus an
 `\EFI\BOOT\BOOTX64.EFI` fallback, since installer-created entries often
 don't stick on RAIDXpert firmware).
 
-**5. Reboot.** `sudo reboot` — the system now boots from the array on its
-own. If the first boot misbehaves, hit `e` in GRUB and add
-`rd.driver.blacklist=nvme` to prove the rcraid path, then revert.
+**5. Check boot safety, then reboot.** Before rebooting, run
+`scripts/verify-boot-safety.sh` against the **installed system**. The script
+checks DKMS state, the module on disk and each kernel's initramfs in the
+system it runs in; run in the live session it checks the live `/boot`, not
+the target. In the Phase 1 live session the array is still up, so chroot
+into the mounted target and run it there. The installer probes
+`/dev/rcraid0p*` for the partition holding `/etc/os-release` (the same check
+as `install-livecd.sh`), so do the same instead of assuming
+`/dev/rcraid0p2`:
+
+```sh
+# Find and mount the target root: the array partition with /etc/os-release.
+# Start from an empty /mnt so an unrelated mount cannot be mistaken for it.
+sudo umount /mnt 2>/dev/null || true
+root=""
+for p in /dev/rcraid0p*; do
+    sudo mount "$p" /mnt 2>/dev/null || continue
+    if [ -e /mnt/etc/os-release ]; then
+        root=$p
+        echo "target root: $p"
+        break
+    fi
+    sudo umount /mnt
+done
+[ -n "$root" ] || { echo "ERROR: no /dev/rcraid0p* partition holds /etc/os-release; not continuing" >&2; exit 1; }
+
+# Copy the verifier into the target so it is there after boot, then unmount it.
+sudo mkdir -p /mnt/usr/local/sbin
+sudo install -m 0755 scripts/verify-boot-safety.sh \
+    /mnt/usr/local/sbin/rcraid-verify-boot-safety
+sudo umount /mnt
+
+# Run the verifier in a private mount namespace, so its temporary mounts are
+# gone when it exits or fails and /mnt is free for the next run or the installer.
+sudo unshare -m sh -c '
+set -eu
+mount --make-rprivate /
+trap "umount -R /mnt 2>/dev/null || true" EXIT
+mount "$1" /mnt
+for d in dev proc sys; do mount --bind /$d /mnt/$d; done
+chroot /mnt /usr/local/sbin/rcraid-verify-boot-safety
+' _ "$root"
+```
+
+`install-livecd.sh` does not copy this checkout or the script to the target,
+so the `install` line above is what puts the verifier on the installed system.
+Once it boots, run `/usr/local/sbin/rcraid-verify-boot-safety` there before
+every reboot after a kernel update. If you skipped the copy, run the script
+from any checkout of this repository on the installed system instead.
+
+Fix every failure the verifier reports, then rerun it in the same chroot until it passes; do not reboot after a failure. Then `sudo reboot` — the system now boots from the array on its own. If the
+first boot misbehaves, do **not** add `rd.driver.blacklist=nvme`:
+`rcraid-bind` needs the NVMe namespace to appear (it reads the RAIDCore
+metadata at LBA `0x5000` through `/dev/nvmeXn1`), so hiding `nvme` stops the
+helper from binding the array. Check instead that `rcraid` is in the
+initramfs and look for the members in `dmesg | grep -i rcraid`.
+
+From a fresh live USB the previously loaded driver is gone, so the array's
+partitions do not exist yet: build and load the driver and bind the members
+first (see **Build and load by hand** below, or run
+`sudo ./install-livecd.sh` and stop at its prompt). Then find and mount the
+target root the same way as in the probe in step 5 (the `/dev/rcraid0p*`
+partition with `/etc/os-release`; do not assume `/dev/rcraid0p2`), and list
+the target's initramfs directly (`<kver>` is the target kernel, not the live
+kernel):
+
+```sh
+sudo mount /dev/rcraid0p<N> /mnt                              # target root (see step 5)
+sudo lsinitramfs /mnt/boot/initrd.img-<kver> | grep 'rcraid\.ko'   # initramfs-tools
+sudo lsinitrd /mnt/boot/initramfs-<kver>.img | grep 'rcraid\.ko'   # dracut
+```
+
+These two commands check only that the initramfs contains the module. They
+do not run the script's DKMS, on-disk-module or kernel-header checks — use
+`scripts/verify-boot-safety.sh` for those.
 
 > Boot-from-RAID5 is untested. Do **not** load a RAID 5 root volume with
 > `parity_writes=1`: the driver keeps it read-only until the background
 > parity-initialisation pass finishes, and the initramfs/systemd do not wait
 > for that pass before mounting or remounting root.
-
-> A `blacklist nvme` line in `/etc/modprobe.d` is **not** equivalent: if the
-> initramfs loads `nvme` first, the blacklist never applies and `rc_init`
-> finds no adapters. On a test rig that must keep `nvme` away, also add
-> `install nvme /bin/false`, run `update-initramfs -u`, and `modprobe -r nvme`
-> before binding (issue #15).
 
 ### 🅑 Mount an array from an existing Linux install (DKMS, persistent)
 
@@ -323,14 +389,19 @@ echo 0000:81:00.0 | sudo tee /sys/bus/pci/drivers/nvme/unbind
 echo 0000:82:00.0 | sudo tee /sys/bus/pci/drivers/nvme/unbind
 
 sudo insmod ./rcraid.ko                 # read-only (safest first run)
-sudo insmod ./rcraid.ko enable_writes=1 # read-write
+# ...or, instead of the line above, load read-write:
+# sudo insmod ./rcraid.ko enable_writes=1
+# RAID 5 also needs parity_writes=1 (enable_writes=1 parity_writes=1);
+# RAID 6 stays read-only.
 
 # Confirm it came up:
 sudo dmesg | grep -E 'rcraid|rc_volume' | tail -20
 lsblk /dev/rcraid0
 ```
 
-Then format/mount as any disk, e.g. a fresh whole-disk XFS:
+Then format/mount as any disk, e.g. a fresh whole-disk XFS. This needs the
+writable load (`enable_writes=1`, plus `parity_writes=1` on RAID 5 — the
+alternative above); a read-only load is for inspection only:
 
 ```sh
 sudo mkfs.xfs -f -d su=256k,sw=<num_members> /dev/rcraid0
@@ -386,8 +457,9 @@ Full setup, troubleshooting, and the Secure-Boot / signing details are in
   it; what is still owed is corroboration — no vendor-written array has been
   read back through it, so treat that as the last open check rather than as
   doubt about the layout. Don't write without the opt-in; there is no
-  write-hole journal, rebuild is manual, and no firmware-created parity array
-  has been tested yet (issue #6).
+  write-hole journal, manual `START_RESYNC` rebuild is hardware-validated
+  while reset-triggered automatic rebuild is unvalidated, and no
+  firmware-created parity array has been tested yet (issue #6).
 - **SATA RAID** — the `43BD / 7905 / 7916 / 7917` controllers are **not
   claimed**; the AHCI path is unimplemented, so those devices stay bound to
   `ahci` (see #7).
@@ -406,10 +478,10 @@ Full setup, troubleshooting, and the Secure-Boot / signing details are in
   many requests in flight at once (which is what the numbers above measure),
   not from one request fanning out. The fan-out path is wired up but
   unreachable by design — see
-  [`docs/IMPLEMENTATION.MD`](docs/IMPLEMENTATION.MD).
+  [`IMPLEMENTATION.MD`](IMPLEMENTATION.MD).
 
 The prioritized checklist lives in
-[`docs/IMPLEMENTATION.MD`](docs/IMPLEMENTATION.MD).
+[`IMPLEMENTATION.MD`](IMPLEMENTATION.MD).
 
 ---
 
@@ -436,10 +508,10 @@ page-aligned tests can never generate).
 
 | Doc | What's in it |
 |-----|--------------|
-| [`docs/STATUS.md`](docs/STATUS.md) | Current state, implementation history, and the timeout / reset / dead-controller design |
-| [`docs/IMPLEMENTATION.MD`](docs/IMPLEMENTATION.MD) | Prioritized checklist toward a daily-driver release |
-| [`docs/REVERSE_ENGINEERING.md`](docs/REVERSE_ENGINEERING.md) | RE reference — Windows-driver findings, geometry, and remaining unknowns |
-| [`docs/RE_METHODOLOGY.md`](docs/RE_METHODOLOGY.md) | Clean-room process and legal record |
+| [`STATUS.md`](STATUS.md) | Current state, implementation history, and the timeout / reset / dead-controller design |
+| [`IMPLEMENTATION.MD`](IMPLEMENTATION.MD) | Prioritized checklist toward a daily-driver release |
+| [`REVERSE_ENGINEERING.md`](REVERSE_ENGINEERING.md) | RE reference — Windows-driver findings, geometry, and remaining unknowns |
+| [`RE_METHODOLOGY.md`](RE_METHODOLOGY.md) | Clean-room process and legal record |
 
 **Repository layout**
 

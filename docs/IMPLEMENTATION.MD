@@ -484,9 +484,9 @@ ORLM, COW, P2PDMA, io_uring, ZNS/FDP) are not on the daily-driver path at all.
 
 | Phase | Feature | Status (2026-11-14) | Enables |
 |---|---|---|---|
-| 0 | RAID 0 / 1 / 10 I/O + rebuild | ✅ RAID0 and RAID1 shipped and hardware-validated; RAID10 feature-complete, array-box run deferred until a scratch array exists ([VALIDATION_RAID10.md](VALIDATION_RAID10.md)) | Production baseline |
+| 0 | RAID 0 / 1 / 10 I/O + rebuild | ✅ RAID0 and RAID1 shipped and hardware-validated; RAID10 feature-complete, driver-stamped 2×2 run is partial, firmware-created array-box run deferred until a scratch array exists ([VALIDATION_RAID10.md](VALIDATION_RAID10.md)) | Production baseline |
 | 1 | RAID 5/6 I/O + rebuild | 🟡 Assembly + reads wired; RAID 5 writes opt-in and hardware-validated 2026-11-13, RAID 6 forced read-only; create/delete metadata is a lab-only writer (RAID 5 behind `parity_create=1`, no longer rig-exercised); first firmware 3-disk RAID 5 metadata parsed, assembled and read back 2026-11-08 (`0x1BF5`, N=3, `(N-1)` × user size); placement settled from the vendor core, corroboration pending (issue #6); Q generator now the vendor's EVENODD, uncalled (issue #10); RAID 5 degraded reads + manual parity rebuild hardware-validated 2026-11-13 | Inspect and read existing parity arrays |
-| 2 | Rig metadata fixtures for levels no firmware produced | ⏳ Planned — `scripts/qemu-test/mkmeta.py` writes RAID 0/1 for the QEMU rig only; this is test-fixture generation, not array lifecycle: real arrays are created in the UEFI RAIDXpert2 utility and no install path waits for it | QEMU scenarios at RAID10 and synthetic parity levels |
+| 2 | Rig metadata fixtures for levels no firmware produced | 🟡 Partial — `scripts/qemu-test/mkmeta.py` writes RAID 0/1/5/10 for the QEMU rig (synthetic RAID 5 `raid5-parity-write` and RAID 10 `raid10-prp-split` scenarios pass in CI); RAID 6 metadata remains unwritten. Test-fixture generation only, not array lifecycle: real arrays are created in the UEFI RAIDXpert2 utility and no install path waits for it | QEMU scenarios at synthetic parity levels |
 | 3 | OCE (Online Capacity Expansion) | 🗺️ Roadmap — this driver | Add drives online, restripe, grow FS |
 | 4 | ORLM (Online RAID Level Migration) | 🗺️ Roadmap — this driver | RAID 0↔5↔6↔10 online, zero host CPU |
 | 5 | COW snapshots + instant clone | 🗺️ Future | Fast clones, no space cost |
@@ -535,12 +535,13 @@ code-only items instead. Nothing in the tree's claims softens because of this:
 the README/STATUS/runbook wording already states what has not been validated,
 and it stays accurate until someone with a scratch array runs it.
 
-1. **Rig metadata fixtures for RAID10/5/6** — `scripts/qemu-test/mkmeta.py`
-   writes RAID 0/1 only, so the rig cannot boot a synthetic array at any other
-   level. Implement the records (RAID10 first: `0x1BF6` + 2×2 is already proven
-   by the X399 fixtures). This is fixture generation for the QEMU rig, not
-   array lifecycle: no install path depends on it, because `install-livecd.sh`
-   requires the array the UEFI RAIDXpert2 utility created (issue #16).
+1. **Rig metadata fixture for RAID 6** — `scripts/qemu-test/mkmeta.py`
+   writes RAID 0/1/5/10, and the QEMU rig exercises RAID 10
+   (`raid10-prp-split`) and RAID 5 (`raid5-parity-write`) fixtures. RAID 6
+   metadata is not written yet; this is fixture generation for the QEMU rig,
+   not array lifecycle: no install path depends on it, because
+   `install-livecd.sh` requires the array the UEFI RAIDXpert2 utility created
+   (issue #16).
 2. **Corroborate the RAID5/6 on-disk placement** (issue #6) — *deferred: needs
    a firmware- or vendor-created array, i.e. a scratch array.* The read-only
    parity path assembles and reads: a firmware-created 3-disk RAID 5 was
@@ -560,8 +561,9 @@ and it stays accurate until someone with a scratch array runs it.
    vendor-written parity array rests on AMD's code rather than on observation.
 3. **RAID10 array-box run** — *deferred: needs a firmware-created RAID 10, i.e.
    a scratch array.* [`VALIDATION_RAID10.md`](VALIDATION_RAID10.md)'s results
-   table is empty and it is the only thing between a finished feature and
-   promoting it in README/STATUS. Note the scope limit recorded
+   table has only driver-stamped partial rows (2026-11-14) and no
+   firmware-created array has run; that run is the only thing between a
+   finished feature and promoting it in README/STATUS. Note the scope limit recorded
    in step 1 there: the adjacent-pair convention is corroborated for 2×2
    only, and a 6-member 3×2 would assemble on the same unverified
    assumption.

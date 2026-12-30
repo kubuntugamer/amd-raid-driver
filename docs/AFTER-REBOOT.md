@@ -145,6 +145,7 @@ make -C /lib/modules/$(uname -r)/build M="$PWD" modules
 sudo "/usr/src/linux-headers-$(uname -r)/scripts/sign-file" sha256 \
     /var/lib/shim-signed/mok/MOK.priv /var/lib/shim-signed/mok/MOK.der \
     rcraid.ko
+```
 
 Use the paths belonging to whichever key §3a ended up with — signing with a
 cert that is not enrolled leaves the module unloadable with the same

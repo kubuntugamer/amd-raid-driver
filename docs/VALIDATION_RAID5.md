@@ -30,7 +30,7 @@ creating a new array in the RAIDXpert2 UEFI utility first:
 | `FirstCount` / `SecondCount` | `1` / `3` |
 | `Capacity` | `15,625,838,592` sectors |
 | per-member `UserDataSize` | `7,812,919,296` sectors |
-| per-member `UserDataOffset` | `0x105000` sectors (1,069,547,520 B) |
+| per-member `UserDataOffset` | `0x105000` sectors (547,356,672 B) |
 | `ChunkSize` / `ChunkIndex` | `0` / `3` → **256 KiB** stripe |
 
 Capacity is exactly `(N-1) × UserDataSize`, which is RAID 5. This also
@@ -103,11 +103,13 @@ need them; and the synchronous PRP path now expresses a transfer whose last
 page is partial, so the rebuild tail completes.
 
 Limits: one failed member only (two are fatal and the volume reports `failed`),
-writes are refused while degraded, rebuild is manual via START_RESYNC, state is
-in-memory only (a reboot reassembles as in-sync), and only 4 members × 256 KiB
-chunks were tested. The write hole remains open. Parity initialisation was
-added after this run (2026-12-29, QEMU-verified only) and has not been
-hardware-validated yet.
+writes are refused while degraded, manual START_RESYNC rebuild is
+hardware-validated (a controller reset that recovers a failed member can also
+queue a rebuild without START_RESYNC, but that automatic path is unvalidated),
+state is in-memory only (a reboot reassembles as in-sync), and only 4 members
+× 256 KiB chunks were tested. The write hole remains open. Parity
+initialisation was added after this run (2026-12-29, QEMU-verified only) and
+has not been hardware-validated yet.
 
 ## Parity initialisation — 2026-12-29 (QEMU only, hardware run owed)
 
@@ -437,8 +439,12 @@ data nor parity and is not a substitute for a vendor-written fixture.
   now builds parity at assembly (QEMU-verified 2026-12-29, no hardware run
   yet). Firmware/BIOS acceptance of a driver-stamped parity generation is
   untested. RAID 6 CREATE remains refused.
-- Member rebuild and degraded reads (RAID5 has no single-member reconstruction
-  path in this driver).
+- Reset-triggered automatic rebuild, persistent member state, and write-hole
+  handling — degraded reads and manual `START_RESYNC` rebuild are
+  hardware-validated (see the 2026-11-13 section), but a controller reset that
+  recovers a failed member can queue a rebuild without `START_RESYNC`, and
+  that automatic path is unvalidated. Member state is in-memory only, and the
+  write hole remains open.
 - Boot-from-RAID5. With `parity_writes=1` on a root volume the initramfs and
   systemd do not wait for `parity_init=done`, so an early read-write remount or
   fsck can fail; keep boot-from-RAID5 read-only until the initramfs waits for
@@ -474,10 +480,10 @@ of the stamped generation, and array lifecycle is now UEFI RAIDXpert2 only.
 ## Promote
 
 Do **not** mark RAID 5 stable until write-hole handling exists, parity
-initialisation has had a hardware run, automatic rebuild exists, and a
-firmware-created parity array has run. Writes, placement, degraded reads and
-manual rebuild are no longer the gate: the opt-in write path and the manual
-rebuild are hardware-validated (rows 4–6 and the 2026-11-13 section), and the
-layout is settled against the vendor code. The README row may say "opt-in
-writes and degraded/rebuild hardware-validated; parity init QEMU-verified; no
-write-hole journal".
+initialisation has had a hardware run, reset-triggered automatic rebuild has
+been validated, and a firmware-created parity array has run. Writes,
+placement, degraded reads and manual rebuild are no longer the gate: the
+opt-in write path and the manual rebuild are hardware-validated (rows 4–6 and
+the 2026-11-13 section), and the layout is settled against the vendor code.
+The README row may say "opt-in writes and degraded/rebuild hardware-validated;
+parity init QEMU-verified; no write-hole journal".
