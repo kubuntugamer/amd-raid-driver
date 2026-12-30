@@ -175,7 +175,11 @@ switch Secure Boot back **on** afterwards (Step 4).
 > `parity_writes=1` assembles read-only until the background
 > parity-initialisation pass finishes, and the installed initramfs/systemd
 > do not wait for that pass before mounting or remounting root. Use RAID 0,
-> RAID 1 or RAID 10 for the root volume.
+> RAID 1 or RAID 10 for the root volume. **Existing RAID 5 root installs:**
+> `install-dkms.sh` refuses the upgrade when `/` depends on a RAID 5 volume;
+> the new driver holds the volume read-only until the pass finishes, so root
+> cannot be remounted. Keep the current driver version, or move root off the
+> RAID 5 array before upgrading.
 
 ### Step 1 — Create the array in firmware, then expose `/dev/rcraid0`
 

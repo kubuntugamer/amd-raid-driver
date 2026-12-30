@@ -4614,7 +4614,7 @@ static int rc_volume_parity_init_fn(void *arg)
 	const int parity = nm - 1;
 	const u32 row_sectors = chunk * (u32)parity;
 	const u64 total = rc_volume_parity_init_total;
-	u64 rows, row;
+	u64 rows, row, member_sectors;
 	int ret = 0, retries = 0;
 
 	rc_printk(RC_NOTE,
@@ -4638,6 +4638,31 @@ static int rc_volume_parity_init_fn(void *arg)
 		goto out;
 	}
 	rows = total / row_sectors;
+
+	/* Every member must hold the full per-member slice this pass reads
+	 * and writes.  Members can declare different user-data sizes while
+	 * each one's LD capacity still equals user_sz x data columns, and the
+	 * volume capacity comes from the first member; without this check a
+	 * smaller member would be written past its declared slice. */
+	member_sectors = rows * chunk;
+	{
+		int j;
+
+		for (j = 0; j < nm; j++) {
+			struct rc_adapter *a = rc_volume_members[j];
+
+			if (!a || !a->ctx.nvme.ld_valid ||
+			    member_sectors > a->ctx.nvme.ld_userdata_size) {
+				rc_printk(RC_ERROR,
+					  "rc_volume_parity_init: member %d declared user-data %llu sectors is smaller than the pass extent %llu sectors — refusing to write; volume stays READ-ONLY\n",
+					  j,
+					  (unsigned long long)(a ? a->ctx.nvme.ld_userdata_size : 0),
+					  (unsigned long long)member_sectors);
+				ret = -EINVAL;
+				goto out;
+			}
+		}
+	}
 
 	while (READ_ONCE(rc_volume_parity_init_hold)) {
 		if (kthread_should_stop()) {

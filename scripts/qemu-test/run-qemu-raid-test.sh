@@ -281,6 +281,11 @@ finally:
 PY
     CAP_SECTORS="$(echo "$MKMETA_OUT" | awk -F= '/^capacity_sectors=/ {print $2}')"
     [ -n "$CAP_SECTORS" ] || { echo "parity-init: no capacity_sectors from the writer" >&2; exit 1; }
+    # The guest's degraded-read digest covers the 4 MiB region at 16 MiB.
+    [ "$(( CAP_SECTORS * 512 ))" -ge $(( 20 * 1024 * 1024 )) ] || {
+        echo "parity-init: logical volume is $(( CAP_SECTORS * 512 / 1048576 )) MiB; the 16-20 MiB readback region needs a volume of at least 20 MiB — use a larger --size-mib" >&2
+        exit 2
+    }
     PARITY_ROW_SECTORS=$(( CHUNK_SECTORS * (MEMBERS - 1) ))
     [ $(( CAP_SECTORS % PARITY_ROW_SECTORS )) -eq 0 ] || {
         echo "parity-init: capacity is not a whole number of rows" >&2

@@ -203,8 +203,10 @@ read-only; `enable_writes=1` alone is not enough.
 readable, but reads of the missing member reconstruct from parity only when
 parity is valid. While initialisation is running or has failed, missing-member
 reads return `EIO` and rebuild is refused. A second failed member is fatal.
-Trigger a rebuild with `AMD_IOCTL_START_RESYNC` once parity initialisation is
-done and the member is usable again.
+Trigger a rebuild with `AMD_IOCTL_START_RESYNC` once the member is usable again
+and parity is valid: when initialisation is `done`, or when it is `none` (the
+default read-only configuration, whose parity is the existing firmware data).
+Rebuild is refused while initialisation is `running` or `failed`.
 
 ## 0. Trust gate
 
