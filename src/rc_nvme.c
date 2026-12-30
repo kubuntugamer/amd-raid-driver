@@ -1711,6 +1711,7 @@ static int rc_nvme_create_one_io_queue(struct rc_adapter *adapter,
 	 * tags[hctx_idx] array once nr_hw_queues > 1. */
 	q->hctx_idx   = qid - 1;
 	spin_lock_init(&q->lock);
+	mutex_init(&q->sync_lock);
 	init_waitqueue_head(&q->cq_wait);
 
 	sq_bytes = (size_t)depth * RC_NVME_SQ_ENTRY_SIZE;
@@ -2001,6 +2002,9 @@ static void rc_nvme_io_submit(struct rc_nvme_io_queue *q,
 	spin_unlock_irqrestore(&q->lock, flags);
 }
 
+static void rc_nvme_disable_dead_controller(struct rc_adapter *adapter);
+static void rc_nvme_schedule_auto_reset(struct rc_adapter *adapter);
+
 /* Synchronous I/O command (always CID RC_VOLUME_SYNC_CID, a value outside
  * the blk-mq tag space) used for metadata reads before
  * the blk-mq disk is up — and during module reload / controller auto-reset,
@@ -2027,6 +2031,18 @@ static int rc_nvme_io_cmd_sync(struct rc_adapter *adapter,
 		return -ENODEV;
 	q = nvme->io_queues[0];
 
+	/* Only one complete synchronous command may own the queue's
+	 * sync_pending/sync_cid handshake at a time (e.g. DELETE against the
+	 * parity-initialisation worker). */
+	mutex_lock(&q->sync_lock);
+	if (READ_ONCE(nvme->dead)) {
+		mutex_unlock(&q->sync_lock);
+		rc_printk(RC_WARN,
+			  "rc_nvme_io_cmd_sync: %s controller dead — refusing opc=0x%02x\n",
+			  pci_name(adapter->pdev), cmd->opc);
+		return -ENODEV;
+	}
+
 	/* Arm the handshake BEFORE the doorbell rings — the ISR can run the
 	 * moment the controller sees the SQE.  The rolling sequence in the
 	 * CID's low byte keeps a stale CQE from a previously timed-out sync
@@ -2040,6 +2056,7 @@ static int rc_nvme_io_cmd_sync(struct rc_adapter *adapter,
 	if ((u32)q->sq_depth <= 1 ||
 	    q->sq_inflight > (u32)q->sq_depth - 2) {
 		spin_unlock_irqrestore(&q->lock, flags);
+		mutex_unlock(&q->sync_lock);
 		rc_printk(RC_WARN,
 			  "rc_nvme_io_cmd_sync: %s qid=%u SQ full (%u in flight) — try again\n",
 			  pci_name(adapter->pdev), q->qid, q->sq_inflight);
@@ -2113,9 +2130,24 @@ static int rc_nvme_io_cmd_sync(struct rc_adapter *adapter,
 		spin_lock_irqsave(&q->lock, flags);
 		q->sync_pending = false;
 		spin_unlock_irqrestore(&q->lock, flags);
+		/* The timed-out command may still DMA into its caller's buffers.
+		 * Quiesce the controller before returning so those buffers are not
+		 * freed or reused while the command can still touch them.  Do NOT
+		 * schedule auto-reset here: a timeout in a terminal rebuild or
+		 * parity-initialisation path must leave the member failed instead
+		 * of automatically re-admitting it and restarting the operation.
+		 * The blk-mq timeout path still performs normal recovery, and a
+		 * caller with an outstanding media obligation (metadata restore)
+		 * recovers synchronously before continuing.  Latch auto-reset off
+		 * so a concurrent degrade/reset path cannot readmit this member
+		 * either; only a manual (or explicit internal) reset clears it. */
+		WRITE_ONCE(nvme->dead, true);
+		WRITE_ONCE(nvme->auto_reset_disabled, true);
+		rc_nvme_disable_dead_controller(adapter);
 		rc_printk(RC_ERROR,
-			  "rc_nvme_io_cmd_sync: timeout waiting for CQE (opc=0x%02x)\n",
+			  "rc_nvme_io_cmd_sync: timeout waiting for CQE (opc=0x%02x) — controller quiesced\n",
 			  cmd->opc);
+		mutex_unlock(&q->sync_lock);
 		return -ETIMEDOUT;
 	}
 
@@ -2123,8 +2155,10 @@ static int rc_nvme_io_cmd_sync(struct rc_adapter *adapter,
 		rc_printk(RC_ERROR,
 			  "rc_nvme_io_cmd_sync: opc=0x%02x SC/SCT=0x%04x\n",
 			  cmd->opc, sc_sct);
+		mutex_unlock(&q->sync_lock);
 		return -EIO;
 	}
+	mutex_unlock(&q->sync_lock);
 	return 0;
 }
 
@@ -2133,6 +2167,8 @@ static int rc_nvme_read_lba(struct rc_adapter *adapter, u64 slba,
 			    u16 nlb_zbased, dma_addr_t buf_dma);
 static int rc_nvme_write_lba(struct rc_adapter *adapter, u64 slba,
 			     u16 nlb_zbased, dma_addr_t buf_dma);
+static int __rc_nvme_reset_controller(struct rc_adapter *adapter,
+				      bool auto_reset);
 static int rc_volume_create_disk(void);
 static void rc_volume_parse_logical_device(struct rc_adapter *adapter);
 static void rc_nvme_auto_reset_fn(struct work_struct *w);
@@ -2292,8 +2328,8 @@ static void rc_nvme_meta_write_probe(struct rc_adapter *adapter,
 	struct device *dev = &adapter->pdev->dev;
 	u8 *page, *built, *junk;
 	dma_addr_t page_dma;
-	bool junk_done = false;
-	int ret;
+	bool junk_done = false, restored = false;
+	int i, ret;
 
 	/* Two sectors in one page rather than two stack blocks: keeps the
 	 * frame small enough for -Wframe-larger-than and gives the buffers
@@ -2329,9 +2365,29 @@ static void rc_nvme_meta_write_probe(struct rc_adapter *adapter,
 		/* Restore regardless: after a failed junk phase we cannot
 		 * tell whether the junk block reached media, and a member
 		 * left carrying one will not assemble. */
-		ret = rc_nvme_write_verify_lba(adapter, RC_MB_METADATA_LBA,
-					       built, "restore");
-		if (ret)
+		/* A junk-phase timeout quiesces the controller, so recover it
+		 * before restoring.  Retry a restore that itself dies: the
+		 * original block must be back on media and verified, not just
+		 * attempted once. */
+		for (i = 0; i < 3; i++) {
+			if (READ_ONCE(adapter->ctx.nvme.dead)) {
+				ret = rc_nvme_reset_controller(adapter);
+				if (ret) {
+					rc_printk(RC_ERROR,
+						  "rc_meta_write_probe: %s recovery before restore failed (%d)\n",
+						  pci_name(adapter->pdev), ret);
+					continue;
+				}
+			}
+			ret = rc_nvme_write_verify_lba(adapter,
+						       RC_MB_METADATA_LBA,
+						       built, "restore");
+			if (!ret) {
+				restored = true;
+				break;
+			}
+		}
+		if (ret || !restored)
 			goto out;
 	}
 
@@ -4413,6 +4469,18 @@ static bool rc_volume_parity_write_ready(void)
 	return true;
 }
 
+/* Can a missing RAID5 member be reconstructed from parity yet?  An
+ * existing firmware array (state NONE) has valid parity; a driver-created
+ * array becomes valid only when its initialisation pass reaches DONE.
+ * While that pass is RUNNING or FAILED, uninitialised rows make parity
+ * reconstruction and rebuild unsafe. */
+static bool rc_volume_parity_reconstruct_ready(void)
+{
+	int st = atomic_read(&rc_volume_parity_init_state);
+
+	return st != RC_PARITY_INIT_RUNNING && st != RC_PARITY_INIT_FAILED;
+}
+
 /* Does [pos, pos + nr_sectors) cover exactly one complete RAID 5 row? */
 static bool rc_volume_parity_full_row(sector_t pos, u32 nr_sectors)
 {
@@ -4663,7 +4731,8 @@ static int rc_volume_parity_init_fn(void *arg)
 		ret = rc_nvme_flush(rc_volume_members[parity]);
 		if (!ret)
 			break;
-		if (++retries > RC_RESYNC_MAX_RETRIES) {
+		/* A timeout quiesced the controller; do not retry against it. */
+		if (ret == -ETIMEDOUT || ++retries > RC_RESYNC_MAX_RETRIES) {
 			rc_printk(RC_ERROR,
 				  "rc_volume_parity_init: parity flush failed (%d) — aborting\n",
 				  ret);
@@ -4758,8 +4827,8 @@ static void rc_volume_parity_init_resume(void)
 	mutex_lock(&rc_volume_lock);
 	if (atomic_read(&rc_volume_parity_init_state) !=
 		    RC_PARITY_INIT_RUNNING ||
-	    rc_volume_parity_init_thread || !rc_volume_disk ||
-	    !rc_volume_parity_init_total)
+	    rc_volume_tearing_down || rc_volume_parity_init_thread ||
+	    !rc_volume_disk || !rc_volume_parity_init_total)
 		goto out;
 	for (i = 0; i < rc_volume_member_count && i < RC_VOLUME_MAX_MEMBERS;
 	     i++) {
@@ -4890,8 +4959,18 @@ static blk_status_t rc_volume_parity_degraded_read(struct request *req)
 			break;
 		}
 		if (live & BIT(tgt)) {
+			/* A surviving data member is readable on its own even when
+			 * parity is invalid; only reconstruction depends on parity. */
 			rc = rc_volume_rmw_io(tgt, RC_NVME_NVM_OP_READ,
 					      phys - off, chunk);
+		} else if (!rc_volume_parity_reconstruct_ready()) {
+			rc_printk(RC_ERROR,
+				  "rc_volume: degraded RAID5 read at lba %llu refused — parity is %s\n",
+				  (unsigned long long)cur,
+				  rc_parity_init_state_name(
+					  atomic_read(&rc_volume_parity_init_state)));
+			st = BLK_STS_IOERR;
+			break;
 		} else {
 			rc = rc_volume_parity_reconstruct_chunk(stripe_lba, tgt);
 		}
@@ -4939,6 +5018,7 @@ static blk_status_t rc_volume_parity_rmw_write(struct request *req,
 	sector_t cur = pos;
 	u32 remaining = nr_sectors;
 	blk_status_t st = BLK_STS_OK;
+	bool write_started = false;
 
 	if (nm < 3 || nm > RC_VOLUME_MAX_MEMBERS || !chunk || !row_sectors ||
 	    !chunk_bytes)
@@ -5056,6 +5136,12 @@ static blk_status_t rc_volume_parity_rmw_write(struct request *req,
 					      row * chunk +
 					      rc_volume_member_phys_offset[m],
 					      chunk);
+			/* -EBUSY (SQ full retries exhausted), -ENODEV (dead
+			 * controller refused before submit) and argument errors
+			 * never reached media; every other outcome may have. */
+			if (rc != -EBUSY && rc != -ENODEV &&
+			    rc != -EINVAL && rc != -E2BIG)
+				write_started = true;
 			if (rc) {
 				rc_printk(RC_ERROR,
 					  "rc_volume_parity_rmw_write: write row %llu member %d failed (%d) — parity now stale for that row\n",
@@ -5094,6 +5180,22 @@ static blk_status_t rc_volume_parity_rmw_write(struct request *req,
 	}
 
 out:
+	if (st != BLK_STS_OK && write_started) {
+		/* Once a data chunk write has been submitted, a timeout/failure
+		 * can leave that data updated while parity was never rewritten.
+		 * Reject future reconstruction from this parity until the array
+		 * is reinitialised; surviving data members remain directly
+		 * readable. */
+		int old = atomic_read(&rc_volume_parity_init_state);
+
+		if (old != RC_PARITY_INIT_FAILED) {
+			rc_volume_parity_init_error = -EIO;
+			atomic_set(&rc_volume_parity_init_state,
+				  RC_PARITY_INIT_FAILED);
+			rc_printk(RC_ERROR,
+				  "rc_volume_parity_rmw_write: interrupted RMW leaves data/parity inconsistent — parity marked invalid; writes and degraded reconstruction refused until reinitialised\n");
+		}
+	}
 	up(&rc_volume_parity_lock);
 	return st;
 }
@@ -8791,7 +8893,8 @@ static int rc_volume_resync_fn(void *arg)
 						nlb5);
 			up(&rc_volume_parity_lock);
 			if (err5) {
-				if ((err5 == -EBUSY || err5 == -ETIMEDOUT) &&
+				/* Only -EBUSY is transient; a timeout quiesced the controller. */
+				if (err5 == -EBUSY &&
 				    ++retries <= RC_RESYNC_MAX_RETRIES) {
 					rc_printk(RC_WARN,
 						  "rc_volume_resync: transient RAID5 error (%d) at lba %llu — retry %d/%d\n",
@@ -8912,12 +9015,10 @@ static int rc_volume_resync_fn(void *arg)
 					  list_va[0], list_pa[0]);
 		dma_unmap_single(&srv->pdev->dev, dma, bytes, DMA_FROM_DEVICE);
 		if (err) {
-			/* -EBUSY (shared SQ momentarily full) and -ETIMEDOUT
-			 * are expected transients under concurrent blk-mq
-			 * write traffic on the same queue — retry the chunk
-			 * instead of abandoning the whole resync to a manual
-			 * re-plug. */
-			if ((err == -EBUSY || err == -ETIMEDOUT) &&
+			/* -EBUSY (shared SQ momentarily full) is an expected
+			 * transient under concurrent blk-mq traffic on the same
+			 * queue.  A timeout quiesced the controller, so abort. */
+			if (err == -EBUSY &&
 			    ++retries <= RC_RESYNC_MAX_RETRIES) {
 				rc_printk(RC_WARN,
 					  "rc_volume_resync: transient read error (%d) from survivor %d at lba %llu — retry %d/%d\n",
@@ -8947,7 +9048,7 @@ static int rc_volume_resync_fn(void *arg)
 					  list_va[1], list_pa[1]);
 		dma_unmap_single(&tgt->pdev->dev, dma, bytes, DMA_TO_DEVICE);
 		if (err) {
-			if ((err == -EBUSY || err == -ETIMEDOUT) &&
+			if (err == -EBUSY &&
 			    ++retries <= RC_RESYNC_MAX_RETRIES) {
 				rc_printk(RC_WARN,
 					  "rc_volume_resync: transient write error (%d) to target %d at lba %llu — retry %d/%d\n",
@@ -9151,7 +9252,9 @@ static void rc_volume_rebuild_fn(struct work_struct *w)
 	if (rc_volume_tearing_down || rc_volume_resync_thread ||
 	    !rc_volume_disk || rc_volume_geometry_untrust_reason ||
 	    (get_disk_ro(rc_volume_disk) &&
-	     rc_volume_raid_level != RC_LDT_RAID5))
+	     rc_volume_raid_level != RC_LDT_RAID5) ||
+	    (rc_volume_raid_level == RC_LDT_RAID5 &&
+	     !rc_volume_parity_reconstruct_ready()))
 		goto out;
 
 	for (slot = 0;
@@ -9775,12 +9878,13 @@ EXPORT_SYMBOL_GPL(rc_volume_fail_member_slot);
 int rc_volume_request_resync(void)
 {
 	int ret = 0;
-	int i;
+	int i, pis;
 	bool parked = false;
 	bool raid5;
 
 	mutex_lock(&rc_volume_lock);
 	raid5 = (rc_volume_raid_level == RC_LDT_RAID5);
+	pis = atomic_read(&rc_volume_parity_init_state);
 	if (!rc_volume_disk) {
 		ret = -ENODEV;
 	} else if (rc_volume_geometry_untrust_reason) {
@@ -9791,6 +9895,12 @@ int rc_volume_request_resync(void)
 			  "rc_volume_request_resync: refusing to rebuild — geometry is UNTRUSTED: %s\n",
 			  rc_volume_geometry_untrust_reason);
 		ret = -EROFS;
+	} else if (raid5 && (pis == RC_PARITY_INIT_RUNNING ||
+			    pis == RC_PARITY_INIT_FAILED)) {
+		rc_printk(RC_WARN,
+			  "rc_volume_request_resync: refusing RAID5 rebuild — parity initialisation is %s\n",
+			  rc_parity_init_state_name(pis));
+		ret = (pis == RC_PARITY_INIT_RUNNING) ? -EBUSY : -EIO;
 	} else if (rc_volume_raid_level != RC_LDT_RAID1 &&
 		   rc_volume_raid_level != RC_LDT_RAID10 && !raid5) {
 		ret = -EOPNOTSUPP;
@@ -10077,9 +10187,10 @@ static void rc_nvme_auto_reset_fn(struct work_struct *w)
 		container_of(ctx, struct rc_adapter, ctx);
 	int ret;
 
-	if (!READ_ONCE(nvme->dead)) {
+	if (!READ_ONCE(nvme->dead) ||
+	    READ_ONCE(nvme->auto_reset_disabled)) {
 		rc_printk(RC_INFO,
-			  "rc_nvme_auto_reset_fn: %s already recovered — skipping\n",
+			  "rc_nvme_auto_reset_fn: %s already recovered or terminal-failure latched — skipping\n",
 			  pci_name(adapter->pdev));
 		return;
 	}
@@ -10088,8 +10199,8 @@ static void rc_nvme_auto_reset_fn(struct work_struct *w)
 		  "rc_nvme_auto_reset_fn: %s attempting automatic reset\n",
 		  pci_name(adapter->pdev));
 
-	ret = rc_nvme_reset_controller(adapter);
-	if (ret) {
+	ret = __rc_nvme_reset_controller(adapter, true);
+	if (ret && ret != -EAGAIN) {
 		WRITE_ONCE(nvme->auto_reset_disabled, true);
 		rc_printk(RC_ERROR,
 			  "rc_nvme_auto_reset_fn: %s reset failed (%d); auto-reset disabled — manual sysfs reset required\n",
@@ -10130,10 +10241,12 @@ static void rc_nvme_auto_reset_fn(struct work_struct *w)
  * unchanged.  If a later validation step disagrees, that's a separate
  * recovery problem (different firmware, hot-swap, etc.).
  */
-int rc_nvme_reset_controller(struct rc_adapter *adapter)
+static int __rc_nvme_reset_controller(struct rc_adapter *adapter,
+				      bool auto_reset)
 {
 	void __iomem *base = adapter->ctx.mmio_base;
 	struct rc_nvme_state *nvme = &adapter->ctx.nvme;
+	struct rc_nvme_io_queue *sync_q;
 	struct rc_nvme_sqe cmd;
 	u32 cc, csts, aqa, cur_cc;
 	u64 asq_rb, acq_rb;
@@ -10148,18 +10261,42 @@ int rc_nvme_reset_controller(struct rc_adapter *adapter)
 		return -EINVAL;
 	}
 
+	if (auto_reset && READ_ONCE(nvme->auto_reset_disabled)) {
+		rc_printk(RC_INFO,
+			  "rc_nvme_reset_controller: %s automatic reset suppressed by terminal-failure latch\n",
+			  pci_name(adapter->pdev));
+		return -EAGAIN;
+	}
+
 	rc_printk(RC_NOTE,
 		  "rc_nvme_reset_controller: %s reset requested\n",
 		  pci_name(adapter->pdev));
 
-	/* Flag dead unconditionally — even an operator-initiated reset
-	 * on a still-alive controller wipes outstanding CIDs across the
-	 * CC.EN=0 cycle, so any in-flight requests must be failed. */
+	/* Flag dead and quiesce dispatch before taking sync_lock: quiesce
+	 * waits for in-progress dispatches, and a blocking RAID5 dispatch
+	 * can itself need sync_lock.  Once quiesced, sync_lock excludes any
+	 * synchronous command or its timeout shutdown from the hardware
+	 * reset, so a stale timeout cannot disable a recovered controller. */
 	WRITE_ONCE(nvme->dead, true);
 
 	if (rc_volume_disk) {
 		blk_mq_quiesce_queue(rc_volume_disk->queue);
 		rc_volume_drain_dead();
+	}
+
+	sync_q = nvme->io_queues[0];
+	if (sync_q)
+		mutex_lock(&sync_q->sync_lock);
+
+	if (auto_reset && READ_ONCE(nvme->auto_reset_disabled)) {
+		if (sync_q)
+			mutex_unlock(&sync_q->sync_lock);
+		if (rc_volume_disk)
+			blk_mq_unquiesce_queue(rc_volume_disk->queue);
+		rc_printk(RC_INFO,
+			  "rc_nvme_reset_controller: %s automatic reset suppressed by terminal-failure latch\n",
+			  pci_name(adapter->pdev));
+		return -EAGAIN;
 	}
 
 	mutex_lock(&nvme->admin_mutex);
@@ -10352,6 +10489,8 @@ int rc_nvme_reset_controller(struct rc_adapter *adapter)
 	mutex_unlock(&nvme->admin_mutex);
 	if (rc_volume_disk)
 		blk_mq_unquiesce_queue(rc_volume_disk->queue);
+	if (sync_q)
+		mutex_unlock(&sync_q->sync_lock);
 
 	/* Rejoin policy for a recovered member (CORRECTNESS-CRITICAL for the
 	 * mirrored levels): while this member was FAILED the volume kept
@@ -10420,7 +10559,14 @@ err_irq_enabled:
 	mutex_unlock(&nvme->admin_mutex);
 	if (rc_volume_disk)
 		blk_mq_unquiesce_queue(rc_volume_disk->queue);
+	if (sync_q)
+		mutex_unlock(&sync_q->sync_lock);
 	return ret;
+}
+
+int rc_nvme_reset_controller(struct rc_adapter *adapter)
+{
+	return __rc_nvme_reset_controller(adapter, false);
 }
 
 /* PM suspend for one adapter.

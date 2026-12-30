@@ -272,6 +272,10 @@ if [ "$PARITY_INIT" = 1 ]; then
         PARITY_BYTE=0x00
     fi
     PARITY_EXPECT_MD5="$(python3 -c "import hashlib,sys; b=int(sys.argv[1],0); print(hashlib.md5(bytes([b])*(4*1024*1024)).hexdigest())" "$PARITY_BYTE")"
+    # Also verify the last row's parity chunk on media, so a pass that stops
+    # after the early rows cannot pass the host check.
+    PARITY_LAST_ROW_LBA=$(( (INIT_ROWS - 1) * CHUNK_SECTORS ))
+    PARITY_LAST_MD5="$(python3 -c "import hashlib,sys; b=int(sys.argv[1],0); n=int(sys.argv[2]); print(hashlib.md5(bytes([b])*n).hexdigest())" "$PARITY_BYTE" "$(( CHUNK_SECTORS * 512 ))")"
 fi
 
 # ----------------------------------------------------------------------------
@@ -374,8 +378,17 @@ for i in $(seq 0 $((ATTACH - 1))); do
 done
 
 CONSOLE_LOG="$WORKDIR/console.log"
-echo "==> booting VM (console → $CONSOLE_LOG)"
-timeout --foreground "${RCRAID_QEMU_TIMEOUT:-300}" qemu-system-x86_64 \
+QEMU_TIMEOUT="${RCRAID_QEMU_TIMEOUT:-300}"
+if [ "$PARITY_INIT" = 1 ]; then
+    # The host must outlive the guest's parity-init budget plus boot and test
+    # overhead, or a correct large-array run is killed before it can finish.
+    PARITY_HOST_TIMEOUT=$(( PARITY_INIT_WAIT_S + 120 ))
+    if [ "$PARITY_HOST_TIMEOUT" -gt "$QEMU_TIMEOUT" ]; then
+        QEMU_TIMEOUT="$PARITY_HOST_TIMEOUT"
+    fi
+fi
+echo "==> booting VM (console → $CONSOLE_LOG, timeout ${QEMU_TIMEOUT}s)"
+timeout --foreground "$QEMU_TIMEOUT" qemu-system-x86_64 \
     -M q35 -m 2048 -smp 4 "${ACCEL_ARGS[@]}" \
     -kernel "$KERNEL" \
     -initrd "$WORKDIR/initramfs.gz" \
@@ -435,6 +448,17 @@ if [ "$verdict_pass" = 1 ]; then
             exit 1
         fi
         echo "==> parity member holds the initialised parity pattern on media"
+        got_last="$(dd if="$PARITY_IMG" bs=512 \
+            skip=$(( UD_SECTORS + PARITY_LAST_ROW_LBA )) \
+            count="$CHUNK_SECTORS" 2>/dev/null \
+            | md5sum | cut -d' ' -f1)"
+        if [ "$got_last" != "$PARITY_LAST_MD5" ]; then
+            echo "==> FAIL — parity member last row at $PARITY_LAST_ROW_LBA is not the initialised XOR pattern (got $got_last, want $PARITY_LAST_MD5)"
+            trap - EXIT
+            echo "==> artifacts kept in $WORKDIR"
+            exit 1
+        fi
+        echo "==> parity member last row holds the initialised parity pattern on media"
     fi
     echo "==> PASS"
     grep "rcraid-test:" "$CONSOLE_LOG" | sed 's/^/    /'

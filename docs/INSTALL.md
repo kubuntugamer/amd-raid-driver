@@ -494,6 +494,12 @@ quick-start path 🅐. It builds and loads the driver, hands
 install to set up DKMS, the initramfs hook, and a UEFI boot entry.
 Validated end to end on RAID0 and RAID1.
 
+> **RAID 5 root installation is unsupported.** `install-livecd.sh` refuses
+a RAID 5 root volume before it starts the graphical installer. The driver
+keeps RAID 5 read-only until the background parity-initialisation pass
+finishes, and the installed initramfs/systemd do not wait for that pass
+before mounting or remounting root. Use RAID 0, RAID 1 or RAID 10 for root.
+
 The chroot step runs inside a private mount namespace
 (`unshare --mount --propagation private`). That is mandatory, not tidiness:
 mounts made without it propagate into systemd's service namespaces and keep
@@ -503,19 +509,22 @@ measured leak counts.
 
 The array itself comes from the **UEFI RAIDXpert2 utility**, and that is what
 the script requires: it reads the RAIDCore metadata at LBA `0x5000` and, when
-it finds it, uses exactly those disks as members and writes nothing — the
-level and geometry are the firmware's, RAID 5/6 included. When no disk carries
-that metadata it stops and says so. There is no disk/level menu and no
-install-time array creation: the only userspace writer in this tree
+it finds it, uses exactly those disks as members. Discovery writes nothing to
+them; the level and geometry are the firmware's, RAID 5/6 included. When no
+disk carries that metadata it stops and says so. There is no disk/level menu
+and no install-time array creation: the only userspace writer in this tree
 (`scripts/qemu-test/mkmeta.py`) stamps RAID 0/1 metadata over blank disks for
 the QEMU rig, which is not an install path.
 
 Before handing `rcraid0` over, it checks `/sys/block/rcraid0/ro` and says
 whether the volume is writable for the level it read. A read-only volume
 is a hard stop: RAID 6 has no write path (issue #6), an untrusted geometry
-forces read-only, and a RAID 5 volume stays read-only until its parity
-initialisation pass finishes (the script loads `enable_writes=1
-parity_writes=1` and waits for it; it carries that option into the target
-initramfs). The reason is printed from dmesg. If the volume is read-only for
-any other reason, recreate the array as RAID 0 or RAID 1 in the UEFI utility
-and re-run.
+forces read-only, and a RAID 5 volume is refused for root installation (the
+boot path does not wait for parity initialisation). Loading RAID 5 with
+`parity_writes=1` outside this root-install script runs a parity pass that
+rewrites the parity member; data chunks and firmware metadata are left
+unchanged. The reason for a read-only refusal is printed from dmesg. If the
+parity initialisation failed, do not recreate the array: read `parity_init`
+and dmesg, fix the member error, and re-run. The next assembly starts the
+pass again. If the volume is read-only for any other reason, recreate the
+array as RAID 0 or RAID 1 in the UEFI utility and re-run.

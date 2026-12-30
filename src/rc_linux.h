@@ -236,6 +236,12 @@ struct rc_nvme_io_queue {
     // Guards sq_tail + cq_head + cq_phase against submitter/ISR race.
     spinlock_t     lock;
 
+    // Serializes complete rc_nvme_io_cmd_sync() commands on this queue.
+    // The single sync_pending/sync_cid handshake cannot track two in-flight
+    // synchronous commands, so a second caller must wait for the first to
+    // return (and for a timeout to be quiesced) before arming its own.
+    struct mutex   sync_lock;
+
     // Used only by the boot-time sync helper (rc_nvme_io_cmd_sync) which
     // sleeps here until the matching CQE wakes it.  Once rc_volume_disk
     // is up the ISR routes CQEs to blk_mq_complete_request instead.

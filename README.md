@@ -110,7 +110,7 @@ firmware-created parity array are still unvalidated.
 
 ## 🚀 Key Production Features
 
-*   **Arrays come from firmware; the driver assembles them.** Every level this driver supports — RAID 0, 1, 10, 5 and 6 — is created in the **UEFI RAIDXpert2 utility** before Linux is installed. The installer reads the RAIDCore metadata at LBA `0x5000`, takes exactly the stamped disks as members, writes nothing to them, and takes the level and geometry from those records. A machine with no firmware array stops with a message saying so: there is **no interactive disk/level menu and no install-time array creation**, because the only userspace writer in this tree (`scripts/qemu-test/mkmeta.py`, RAID 0/1 only) stamps metadata over blank disks for the QEMU rig, where firmware records cannot be produced.
+*   **Arrays come from firmware; the driver assembles them.** Every level this driver supports — RAID 0, 1, 10, 5 and 6 — is created in the **UEFI RAIDXpert2 utility** before Linux is installed. Discovery reads the RAIDCore metadata at LBA `0x5000`, takes exactly the stamped disks as members, writes nothing to them, and takes the level and geometry from those records. Loading RAID 5 with `parity_writes=1` runs a parity-initialisation pass that rewrites the parity member and leaves data chunks and firmware metadata unchanged. A machine with no firmware array stops with a message saying so: there is **no interactive disk/level menu and no install-time array creation**, because the only userspace writer in this tree (`scripts/qemu-test/mkmeta.py`, RAID 0/1 only) stamps metadata over blank disks for the QEMU rig, where firmware records cannot be produced.
 *   **Advanced Rootfs Probing:** Phase 2 avoids fragile, hardcoded partition name assumptions. It uses a read-only sandboxed mount-and-probe matrix to peak inside array partitions, locate the genuine system `/etc/os-release`, and seamlessly execute chroot boot configurations on any distribution setup.
 *   **Non-Blocking Asynchronous Completion Engine:** Parent-bio completion is parked on the `kamd_async_worker` kthread queue, so hardware completion contexts return immediately and never stall the block-layer queue; a separate `kamd_resync` thread owns long-running rebuilds. Over-reports from faulty member paths are absorbed by a bounded tombstone pool instead of being fatal.
 *   **Persistent Boot Locks:** Automated **DKMS (Dynamic Kernel Module Support)** registration ensures the module automatically re-compiles against any incoming system kernel updates, paired with initramfs hooks and fallback `efibootmgr` NVRAM UEFI string injection.
@@ -170,6 +170,13 @@ refuses the unsigned module, and the key it would need cannot be enrolled
 without rebooting that session. Signing and enrolling the key is what lets you
 switch Secure Boot back **on** afterwards (Step 4).
 
+> **⚠️ RAID 5 root installation is unsupported.** `install-livecd.sh` refuses
+> a RAID 5 root volume before it starts the graphical installer. RAID 5 with
+> `parity_writes=1` assembles read-only until the background
+> parity-initialisation pass finishes, and the installed initramfs/systemd
+> do not wait for that pass before mounting or remounting root. Use RAID 0,
+> RAID 1 or RAID 10 for the root volume.
+
 ### Step 1 — Create the array in firmware, then expose `/dev/rcraid0`
 
 **The array must already exist before this driver sees anything.** Reboot into
@@ -198,16 +205,20 @@ inventing one.
    ![The entry script running in the live session's Konsole](docs/screenshots/install-01-run-script.png)
 
 3. It looks for the array **RAIDXpert2 created**: RAIDCore metadata at LBA
-   `0x5000`. Exactly the disks carrying it become the members and nothing is
-   written to them — level and geometry come from the firmware's own records,
-   RAID 10/5/6 included. No disk carries it? The script stops and tells you to
-   create the array in the UEFI utility first; nothing has been written.
+   `0x5000`. Exactly the disks carrying it become the members. Discovery
+   writes nothing to them — level and geometry come from the firmware's own
+   records, RAID 10/5/6 included. Loading RAID 5 with `parity_writes=1` starts
+   a parity-initialisation pass that rewrites the parity member only; data
+   chunks and firmware metadata are unchanged. No disk carries it? The script
+   stops and tells you to create the array in the UEFI utility first; nothing
+   has been written.
 4. It then unbinds the members from `nvme`, binds `rcbottom`, forces a probe on
    each PCIe port, and stands up **`/dev/rcraid0`**, and reports the volume and
    whether it is **writable for the level it read**: RAID 0/1 install fine;
    **RAID 5/6 come up read-only by default** (RAID 5 writes need the explicit
-   parity-write opt-in) and the script stops there rather than handing a
-   read-only disk to an installer.
+   parity-write opt-in). RAID 5 root installation is refused: the script stops
+   before the installer because the boot path does not wait for the parity
+   pass. It also stops rather than handing a read-only disk to an installer.
 5. It ends with a prompt and then waits:
    ```
    ➡️  Target /dev/rcraid0 under manual partitioning, map root, and let files copy.
@@ -262,8 +273,7 @@ through to **Partitions**:
    system (`==> [3/3] Mapping Mount Bridges and Diving Inside the Target OS...`).
 2. Inside the target it installs DKMS and the kernel headers, builds and
    installs `rcraid.ko` for **every** installed kernel, bakes the initramfs
-   hook in, persists the driver options (including any parity-write opt-in),
-   and rebuilds the initramfs.
+   hook in, persists the driver options, and rebuilds the initramfs.
 3. It then writes the **firmware boot entry** for the array's own ESP and
    verifies it, printing:
    ```

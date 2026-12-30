@@ -114,8 +114,9 @@ been implemented, it's marked.
 - **In-memory only.** Each assembly re-runs the pass, so a large array waits
   for a full data read + parity write before its first write. No persistence
   flag is written to the members.
-- **`install-livecd.sh`** now waits for the pass after re-loading with
-  `parity_writes=1` instead of treating the read-only state as a veto.
+- **`install-livecd.sh`** refuses RAID 5 root installation: the installed
+  initramfs does not wait for `parity_init=done` before mounting or remounting
+  root. Other levels continue to the installer as before.
 - **QEMU rig.** New `--parity-init` scenario (`raid5-parity-init` in CI):
   members pre-filled with `0x5A` user data and stale parity; the guest checks
   `state=initialising`, `ro=1` and that a write fails, waits for
