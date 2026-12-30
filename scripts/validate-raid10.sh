@@ -221,7 +221,10 @@ fi
 hdr "Still manual (cannot be scripted)"
 cat <<'EOF'
   - Whole-pair fatal boundary: fail BOTH copies of one pair; confirm
-    state=failed and new I/O fast-fails; reset both to recover.
+    state=failed and new I/O fast-fails. Resetting copies does not recover
+    the pair. Reload the driver with enable_writes=1 instead, following the
+    reload procedure in docs/VALIDATION_RAID10.md. Reload only on a
+    disposable array, or when no writes occurred while a copy was failed.
   - Boot-degraded assembly: with allow_degraded=1, remove one copy of a pair,
     reboot; confirm degraded assembly and rebuild on return.  Remove both
     copies of a pair and confirm assembly REFUSES (no /dev/rcraid0).

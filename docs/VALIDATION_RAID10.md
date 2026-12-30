@@ -59,11 +59,14 @@ sudo ./scripts/validate-raid10.sh --full --yes             # destructive: writes
 sudo ./scripts/validate-raid10.sh --full --no-wipe --yes   # rebuild only, data preserved
 ```
 
-`--no-wipe` skips `test_write_path.sh`, so the array's contents survive (failing
-and re-admitting one mirror copy is what RAID is for). Use it when you cannot
-erase the array; quiesce it first. It still reads across the whole device,
-exercises degraded failover, and drives the rebuild write path — it only omits
-the standalone write torture. The rebuild wait auto-sizes from the device
+`--no-wipe` skips `test_write_path.sh` and its write torture, but it is not
+write-free: it runs `sync`, which can flush pending cached data to the array.
+It then fails one copy, reads from the survivor, resets the member and waits
+for the rebuild to write that member from its partner. Use it when you cannot
+erase the array; quiesce it first. It still reads across the whole device and
+exercises degraded failover. (The 2026-11-14 operator run in the
+results table wrote 64 MiB at logical 2 GiB while watching the rebuild; that
+write was a manual step, not part of the script.) The rebuild wait auto-sizes from the device
 (≈3.5 h for 4 TB at a 300 MB/s floor); override with `--timeout N`. Paste the
 full output for sign-off. The fatal whole-pair boundary, the rebuild-sourcing
 proof, and steps 5–6 stay manual.
@@ -170,32 +173,94 @@ corruption.
 
 ## 2. Data path
 
-- [ ] `sudo ./test_write_path.sh --yes /dev/rcraid0` (destructive) passes all
-      four phases: fragmented buffered writes + `fsync`, stripe-unaligned
-      direct writes, `mkfs.ext4` + `e2fsck -fn`, and a clean dmesg tripwire.
+- [ ] `sudo ./test_write_path.sh --yes <target>` (destructive) passes all
+      four phases on the operator-selected scratch target, for example a
+      scratch partition `/dev/rcraid0pN`: fragmented buffered writes +
+      `fsync`, stripe-unaligned direct writes, `mkfs.ext4` + `e2fsck -fn`,
+      and a clean dmesg tripwire. The install test in step 6 needs a
+      disposable whole array.
 - [ ] `fsync`, FUA and `fstrim` behave (no "rejected" / "failed SC/SCT" lines).
 - [ ] Reads round-robin across each pair; writes/discards reach **both** copies.
 
 ## 3. Degraded failover (per column)
 
+- [ ] Before failing any copy, unmount every **mounted** target on the array
+      and close its users. List the mounted targets with
+      `lsblk -nrpo NAME,MOUNTPOINT /dev/rcraid0`, then unmount each non-empty
+      mountpoint with `sudo umount <mountpoint>`. Stop if any unmount fails:
+      filesystem shutdown can flush cached data and make the degraded copies
+      diverge.
+- [ ] If the array carries active swap (`swapon --show` lists it), disable
+      it with `sudo swapoff <device>` and stop if `swapoff` fails. Then check
+      every array device (`/dev/rcraid0` and each partition
+      `/dev/rcraid0pN`) with `sudo fuser -vm <device>`. Clear a device only
+      when it reports no processes and no `kernel` entries (verbose mode
+      reports active swap as a kernel entry); any error output means stop.
+      An open block device also holds the `rcraid` module and prevents unload
+      recovery.
 - [ ] Fail one copy of one pair:
       `echo 0 | sudo tee /sys/block/rcraid0/rcraid/fail_member`
 - [ ] `state` → `degraded`; I/O keeps flowing from the survivor; `members`
       shows slot 0 `failed`.
 - [ ] Fatal boundary: fail **both** copies of a pair. `state` → `failed` and
       new I/O fast-fails (the volume is unserviceable, not silently wrong).
-- [ ] Re-admit a survivor so the array is serviceable again for step 4.
+- [ ] Recover from the fatal boundary: reload the driver **with writes
+      enabled** to reassemble the array `optimal`. Stop the procedure if
+      `sudo rmmod rcraid` fails: a user still holds the array. The write
+      option must be
+      set on the load that first inserts the module: `rcraid-bind` runs
+      `modprobe rcraid` itself, so a later `sudo insmod ./rcraid.ko
+      enable_writes=1` fails with the module already loaded. Either load the
+      module with the option before binding (`sudo rmmod rcraid;
+      sudo insmod ./rcraid.ko enable_writes=1
+      safe_subsys_vendor=<vendor>`, then bind the members), or install a
+      persistent option first (`echo 'options rcraid enable_writes=1' | sudo
+      tee /etc/modprobe.d/rcraid-writes.conf`, `sudo rmmod rcraid`, `sudo
+      modprobe rcraid`, then bind or confirm the members). `insmod` ignores
+      `/etc/modprobe.d`, so pass the array's `safe_subsys_vendor` (the value
+      recorded in `/etc/modprobe.d/rcraid.conf`) explicitly; without it the
+      filter stays at 0 and an unrelated `1022:B000` controller can be
+      probed, so keep non-member controllers bound to `nvme`. If the array's
+      members have different subsystem vendors, no single nonzero filter
+      matches them all (`safe_subsys_vendor` rejects members whose vendor
+      differs), so pass `safe_subsys_vendor=0` instead, but only after
+      confirming that every non-member `1022:B000` controller is bound to
+      `nvme`; keep the vendor filter when all members share a vendor. The explicit
+      `modprobe` after `rmmod` is needed because the members keep
+      `driver_override=rcbottom` but lose their NVMe namespace, so
+      `rcraid-bind` exits at its namespace check and never reaches its own
+      `modprobe`. A module loaded without the option leaves
+      `enable_writes=0`: the volume stays read-only and the rebuild scheduler
+      will not start a RAID 10 rebuild. Resetting one copy is not enough: it
+      parks `needs-resync` while its partner is still `failed`, so no rebuild
+      source exists.
+      ⚠️ Reload reassembles both copies as `optimal` **without resyncing
+      them**: writes made while a copy was failed reached only the survivor,
+      so the stale copy can still serve reads. Use reload recovery only on a
+      disposable array, or when **no writes** (including discard) occurred
+      while any copy was failed. On a retained array, reload is not safe
+      recovery after degraded writes.
 
 ## 4. Rebuild / resync
 
+Start with only the target copy failed and its pair partner live; after the
+fatal whole-pair test above, reload the driver first with `enable_writes=1`
+(see step 3) — only on a disposable array or when no writes occurred while a
+copy was failed.
+
+- [ ] After the reload, fail exactly one copy of one pair:
+      `echo <slot> | sudo tee /sys/block/rcraid0/rcraid/fail_member`
+- [ ] `state` → `degraded`; `members` shows `<slot>` `failed`.
 - [ ] Reset a failed copy:
       `echo 1 | sudo tee /sys/bus/pci/devices/<bdf>/rcraid/reset`
 - [ ] It returns `needs-resync`; the engine rebuilds it **from its pair
       partner** (the only member holding the same column's stripes).
 - [ ] Watch `resync_progress` advance while running **concurrent writes** to
-      `/dev/rcraid0`.
+      the operator-selected scratch target (`<target>`, e.g. a scratch
+      partition `/dev/rcraid0pN`), never the whole retained array.
 - [ ] When it reaches `optimal`, prove the sourcing: fail the *partner* and read
-      back data written during the rebuild — it must be present and correct.
+      back data written to `<target>` during the rebuild — it must be present
+      and correct.
 
 ## 5. Boot-degraded assembly
 
@@ -216,6 +281,8 @@ corruption.
       "pending real-hardware validation" wording from the warning and bullet.
 - [ ] `docs/STATUS.md`: dated `## <date> — RAID10 hardware validation` entry;
       move RAID10 out of "Not yet".
+- [ ] `docs/IMPLEMENTATION.MD`: update the Phase 0 row and any RAID10 item in
+      the roadmap, and link the validation evidence there.
 - [ ] CI: add `raid10`, `raid10-degraded`, `raid10-degraded-boot` to the
       `qemu-rig` matrix.
 

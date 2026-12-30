@@ -27,7 +27,7 @@ creating a new array in the RAIDXpert2 UEFI utility first:
 | `FirstCount` / `SecondCount` | `1` / `3` |
 | `Capacity` | `15,625,838,592` sectors |
 | per-member `UserDataSize` | `7,812,919,296` sectors |
-| per-member `UserDataOffset` | `0x105000` sectors (1,069,547,520 B) |
+| per-member `UserDataOffset` | `0x105000` sectors (547,356,672 B) |
 | `ChunkSize` / `ChunkIndex` | `0` / `3` → **256 KiB** stripe |
 
 Capacity is exactly `(N-1) × UserDataSize`, which is RAID 5. This also
@@ -100,9 +100,12 @@ need them; and the synchronous PRP path now expresses a transfer whose last
 page is partial, so the rebuild tail completes.
 
 Limits: one failed member only (two are fatal and the volume reports `failed`),
-writes are refused while degraded, rebuild is manual via START_RESYNC, state is
-in-memory only (a reboot reassembles as in-sync), and only 4 members × 256 KiB
-chunks were tested. The write hole and parity initialisation remain open.
+writes are refused while degraded, manual START_RESYNC rebuild is
+hardware-validated (a controller reset that recovers a failed member can also
+queue a rebuild without START_RESYNC, but that automatic path is unvalidated),
+state is in-memory only (a reboot reassembles as in-sync), and only 4 members
+× 256 KiB chunks were tested. The write hole and parity initialisation remain
+open.
 
 ## Fast path — one command
 
@@ -390,8 +393,12 @@ data nor parity and is not a substitute for a vendor-written fixture.
   hardware. It remains metadata only, with no initialisation of data or
   parity, and firmware/BIOS acceptance of a driver-stamped parity generation is
   untested. RAID 6 CREATE remains refused.
-- Member rebuild and degraded reads (RAID5 has no single-member reconstruction
-  path in this driver).
+- Reset-triggered automatic rebuild, persistent member state, and write-hole
+  handling — degraded reads and manual `START_RESYNC` rebuild are
+  hardware-validated (see the 2026-11-13 section), but a controller reset that
+  recovers a failed member can queue a rebuild without `START_RESYNC`, and
+  that automatic path is unvalidated. Member state is in-memory only, and the
+  write hole remains open.
 - Boot-from-RAID5.
 - OCE / ORLM / metadata writer.
 
@@ -423,9 +430,12 @@ of the stamped generation, and array lifecycle is now UEFI RAIDXpert2 only.
 
 ## Promote
 
-Do **not** mark RAID 5 stable until parity rebuild and write-hole handling
-exist. Writes and placement are no longer the gate: the opt-in write path is
-hardware-validated (rows 4–6) and the layout is settled against the vendor
-code. The README row may say "opt-in writes hardware-validated; no rebuild",
-and moves to stable only when rebuild, write-hole handling, and a
-firmware-created parity array have run.
+Do **not** mark RAID 5 stable while the write hole and parity initialisation
+remain open. Writes, placement, degraded reads and manual rebuild are no
+longer the gate: the opt-in write path is hardware-validated (rows 4–6), the
+layout is settled against the vendor code, and degraded reads plus manual
+`START_RESYNC` rebuild passed on a 4-member driver-stamped array on
+2026-11-13. The README row may say "writes opt-in; degraded/rebuild validated
+2026-11-13", and moves to stable only when write-hole handling, parity
+initialisation, automatic rebuild and a firmware-created parity array have
+run.
