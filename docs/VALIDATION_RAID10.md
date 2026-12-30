@@ -59,11 +59,12 @@ sudo ./scripts/validate-raid10.sh --full --yes             # destructive: writes
 sudo ./scripts/validate-raid10.sh --full --no-wipe --yes   # rebuild only, data preserved
 ```
 
-`--no-wipe` skips `test_write_path.sh` and makes no logical write to the
-array: it fails one copy, reads from the survivor, resets the member and
-waits for the rebuild to write that member from its partner. Use it when you
-cannot erase the array; quiesce it first. It still reads across the whole
-device and exercises degraded failover. (The 2026-11-14 operator run in the
+`--no-wipe` skips `test_write_path.sh` and its write torture, but it is not
+write-free: it runs `sync`, which can flush pending cached data to the array.
+It then fails one copy, reads from the survivor, resets the member and waits
+for the rebuild to write that member from its partner. Use it when you cannot
+erase the array; quiesce it first. It still reads across the whole device and
+exercises degraded failover. (The 2026-11-14 operator run in the
 results table wrote 64 MiB at logical 2 GiB while watching the rebuild; that
 write was a manual step, not part of the script.) The rebuild wait auto-sizes from the device
 (≈3.5 h for 4 TB at a 300 MB/s floor); override with `--timeout N`. Paste the
@@ -183,6 +184,20 @@ corruption.
 
 ## 3. Degraded failover (per column)
 
+- [ ] Before failing any copy, unmount every **mounted** target on the array
+      and close its users. List the mounted targets with
+      `lsblk -nrpo NAME,MOUNTPOINT /dev/rcraid0`, then unmount each non-empty
+      mountpoint with `sudo umount <mountpoint>`. Stop if any unmount fails:
+      filesystem shutdown can flush cached data and make the degraded copies
+      diverge.
+- [ ] If the array carries active swap (`swapon --show` lists it), disable
+      it with `sudo swapoff <device>` and stop if `swapoff` fails. Then check
+      every array device (`/dev/rcraid0` and each partition
+      `/dev/rcraid0pN`) with `sudo fuser -vm <device>`. Clear a device only
+      when it reports no processes and no `kernel` entries (verbose mode
+      reports active swap as a kernel entry); any error output means stop.
+      An open block device also holds the `rcraid` module and prevents unload
+      recovery.
 - [ ] Fail one copy of one pair:
       `echo 0 | sudo tee /sys/block/rcraid0/rcraid/fail_member`
 - [ ] `state` → `degraded`; I/O keeps flowing from the survivor; `members`
@@ -190,11 +205,13 @@ corruption.
 - [ ] Fatal boundary: fail **both** copies of a pair. `state` → `failed` and
       new I/O fast-fails (the volume is unserviceable, not silently wrong).
 - [ ] Recover from the fatal boundary: reload the driver **with writes
-      enabled** to reassemble the array `optimal`. The write option must be
+      enabled** to reassemble the array `optimal`. Stop the procedure if
+      `sudo rmmod rcraid` fails: a user still holds the array. The write
+      option must be
       set on the load that first inserts the module: `rcraid-bind` runs
       `modprobe rcraid` itself, so a later `sudo insmod ./rcraid.ko
       enable_writes=1` fails with the module already loaded. Either load the
-      module with the option before binding (`sudo rmmod rcraid 2>/dev/null;
+      module with the option before binding (`sudo rmmod rcraid;
       sudo insmod ./rcraid.ko enable_writes=1
       safe_subsys_vendor=<vendor>`, then bind the members), or install a
       persistent option first (`echo 'options rcraid enable_writes=1' | sudo

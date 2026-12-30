@@ -335,8 +335,8 @@ kernel):
 
 ```sh
 sudo mount /dev/rcraid0p<N> /mnt                              # target root (see step 5)
-lsinitramfs /mnt/boot/initrd.img-<kver> | grep 'rcraid\.ko'   # initramfs-tools
-lsinitrd /mnt/boot/initramfs-<kver>.img | grep 'rcraid\.ko'   # dracut
+sudo lsinitramfs /mnt/boot/initrd.img-<kver> | grep 'rcraid\.ko'   # initramfs-tools
+sudo lsinitrd /mnt/boot/initramfs-<kver>.img | grep 'rcraid\.ko'   # dracut
 ```
 
 These two commands check only that the initramfs contains the module. They
@@ -450,8 +450,9 @@ Full setup, troubleshooting, and the Secure-Boot / signing details are in
   it; what is still owed is corroboration — no vendor-written array has been
   read back through it, so treat that as the last open check rather than as
   doubt about the layout. Don't write without the opt-in; there is no
-  write-hole journal, rebuild is manual, and no firmware-created parity array
-  has been tested yet (issue #6).
+  write-hole journal, manual `START_RESYNC` rebuild is hardware-validated
+  while reset-triggered automatic rebuild is unvalidated, and no
+  firmware-created parity array has been tested yet (issue #6).
 - **SATA RAID** — the `43BD / 7905 / 7916 / 7917` controllers are **not
   claimed**; the AHCI path is unimplemented, so those devices stay bound to
   `ahci` (see #7).

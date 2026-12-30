@@ -69,8 +69,10 @@ chunk-boundary and cross-row writes and hardware-validated on 2026-11-13 on a
 4-member driver-stamped array, with the parity chunk XOR-checked on media.
 Degraded reads and manual parity rebuild (`AMD_IOCTL_START_RESYNC`) were
 hardware-validated on 2026-11-13 on a 4-member driver-stamped array; there
-is no write-hole journal, no parity initialisation, no automatic rebuild,
-and member state is in-memory only. A firmware-created 3-disk RAID 5 was parsed,
+is no write-hole journal and no parity initialisation, and member state is
+in-memory only. A controller reset that recovers a failed member can queue a
+rebuild without `START_RESYNC`, but that reset-triggered path is unvalidated.
+A firmware-created 3-disk RAID 5 was parsed,
 assembled and read on 2026-11-08 — `0x1BF5`, volume `optimal`, reads served,
 forced read-only — but that array no longer exists, so it cannot be re-read;
 the QEMU rig re-verified parity assembly on 2026-11-13 with a 4-member
@@ -439,9 +441,10 @@ coherent RMW buffers even when writes are disabled (degraded reads and rebuild
 need them), and the synchronous PRP path now expresses a transfer whose last
 page is partial, so the rebuild's 170-sector tail completes instead of
 aborting. Without the opt-in the volume remains read-only; while degraded it is
-also read-only, and the rebuild is manual. Still open: the write hole, parity
-initialisation, automatic rebuild, vendor-written corroboration, and member
-counts/chunk sizes other than 4×256 KiB.
+also read-only, and manual `START_RESYNC` rebuild is hardware-validated;
+a reset-triggered rebuild that starts without `START_RESYNC` is unvalidated.
+Still open: the write hole, parity initialisation, vendor-written
+corroboration, and member counts/chunk sizes other than 4×256 KiB.
 
 ## 2026-11-13 — Delete/create + I/O across RAID 0, 1, 10 and 5 (hardware)
 

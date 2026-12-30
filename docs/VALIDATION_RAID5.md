@@ -100,9 +100,12 @@ need them; and the synchronous PRP path now expresses a transfer whose last
 page is partial, so the rebuild tail completes.
 
 Limits: one failed member only (two are fatal and the volume reports `failed`),
-writes are refused while degraded, rebuild is manual via START_RESYNC, state is
-in-memory only (a reboot reassembles as in-sync), and only 4 members × 256 KiB
-chunks were tested. The write hole and parity initialisation remain open.
+writes are refused while degraded, manual START_RESYNC rebuild is
+hardware-validated (a controller reset that recovers a failed member can also
+queue a rebuild without START_RESYNC, but that automatic path is unvalidated),
+state is in-memory only (a reboot reassembles as in-sync), and only 4 members
+× 256 KiB chunks were tested. The write hole and parity initialisation remain
+open.
 
 ## Fast path — one command
 
@@ -390,10 +393,12 @@ data nor parity and is not a substitute for a vendor-written fixture.
   hardware. It remains metadata only, with no initialisation of data or
   parity, and firmware/BIOS acceptance of a driver-stamped parity generation is
   untested. RAID 6 CREATE remains refused.
-- Automatic rebuild, persistent member state, and write-hole handling —
-  degraded reads and manual `START_RESYNC` rebuild are hardware-validated
-  (see the 2026-11-13 section), but rebuild is manual, member state is
-  in-memory only, and the write hole remains open.
+- Reset-triggered automatic rebuild, persistent member state, and write-hole
+  handling — degraded reads and manual `START_RESYNC` rebuild are
+  hardware-validated (see the 2026-11-13 section), but a controller reset that
+  recovers a failed member can queue a rebuild without `START_RESYNC`, and
+  that automatic path is unvalidated. Member state is in-memory only, and the
+  write hole remains open.
 - Boot-from-RAID5.
 - OCE / ORLM / metadata writer.
 
