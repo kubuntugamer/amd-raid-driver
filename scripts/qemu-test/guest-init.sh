@@ -245,7 +245,7 @@ if [ "$expected_level" = "raid5" ]; then
         echo "rcraid-test: full-row + RMW writes ok after parity init"
 
         # Fail data member 0; 16 MiB is beyond what rcparitytest wrote, so
-        # the region still holds the pre-boot 0x5A data pattern.  A degraded read
+        # the region still holds the pre-boot seed pattern.  A degraded read
         # must reconstruct it from the freshly initialised parity.
         echo 0 > "$SYSV/fail_member" || fail "fail_member 0"
         sleep 1

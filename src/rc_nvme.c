@@ -4621,7 +4621,14 @@ static int rc_volume_parity_init_fn(void *arg)
 		ret = -EINVAL;
 		goto out;
 	}
-	rows = DIV_ROUND_UP_ULL(total, row_sectors);
+	if (!total || total % row_sectors) {
+		rc_printk(RC_ERROR,
+			  "rc_volume_parity_init: capacity %llu is not a whole number of %u-sector rows — refusing to write partial-row geometry; volume stays READ-ONLY\n",
+			  (unsigned long long)total, row_sectors);
+		ret = -EINVAL;
+		goto out;
+	}
+	rows = total / row_sectors;
 
 	for (row = 0; row < rows; ) {
 		const u64 data_lba = row * chunk;
@@ -5031,6 +5038,14 @@ static blk_status_t rc_volume_parity_rmw_write(struct request *req,
 		st = BLK_STS_IOERR;
 		goto out;
 	}
+	if (!rc_volume_parity_write_ready()) {
+		rc_printk(RC_ERROR,
+			  "rc_volume_parity_rmw_write: parity is %s — refused\n",
+			  rc_parity_init_state_name(
+				  atomic_read(&rc_volume_parity_init_state)));
+		st = BLK_STS_IOERR;
+		goto out;
+	}
 
 	while (remaining) {
 		const u64 row = div_u64(cur, row_sectors);
@@ -5248,6 +5263,15 @@ static blk_status_t rc_volume_dispatch_parity_write(
 	 * folio_wait_writeback forever — 2026-11-13, 3-member RAID 5. */
 	down(&rc_volume_parity_lock);
 	pdu->parity_locked = true;
+	if (!rc_volume_parity_write_ready()) {
+		rc_printk(RC_ERROR,
+			  "rc_volume_dispatch_parity_write: parity is %s — pos=%llu len=%u refused\n",
+			  rc_parity_init_state_name(
+				  atomic_read(&rc_volume_parity_init_state)),
+			  (u64)pos, nr_sectors);
+		rc_volume_unmap_request_sg(pdu);
+		return BLK_STS_IOERR;
+	}
 
 	slot = rc_volume_parity_buf_acquire();
 	if (slot < 0) {
@@ -8081,6 +8105,12 @@ int rc_volume_create_array(u32 raid_type, u32 first, u32 second,
 			cap = want / chunk_sectors * chunk_sectors;
 	}
 	cap = cap / data_cols * data_cols;
+	if (raid_type == RC_MB_DEVTYPE_RAID5) {
+		u64 row_sectors = (u64)chunk_sectors * data_cols;
+
+		/* Parity initialisation writes whole rows across every member. */
+		cap = cap / row_sectors * row_sectors;
+	}
 	element = cap / data_cols;
 	if (!cap || !element) {
 		ret = -EINVAL;

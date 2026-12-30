@@ -225,13 +225,12 @@ if [ "$PARITY_WRITES" = 1 ]; then
     fi
 fi
 
-# RAID 5 parity-init scenario: before boot, data members' user-data regions
-# are filled with 0x5A and the parity member's with 0x33.  0x33 is never the
-# XOR of the data chunks (0x5A for odd data-chunk count, 0x00 for even), so a
-# pass that did nothing fails.  Only a correct initialisation pass turns the
-# parity member into P = XOR(data chunks); a degraded read afterwards proves it.
+# RAID 5 parity-init scenario: before boot, each data member's user-data
+# region gets a member- and row-dependent seed pattern, and the parity member
+# gets a stale row-dependent pattern.  Only a correct initialisation pass
+# turns the parity member into P = XOR(data chunks); a degraded read afterwards
+# and a full XOR check of every initialised row prove it.
 PARITY_INIT_MD5=""
-PARITY_EXPECT_MD5=""
 PARITY_INIT_WAIT_S=120
 if [ "$PARITY_INIT" = 1 ]; then
     UD_SECTORS="$(echo "$MKMETA_OUT" | awk -F= '/^userdata_offset_sectors=/ {print $2}')"
@@ -240,42 +239,87 @@ if [ "$PARITY_INIT" = 1 ]; then
     UD_MIB=$(( UD_SECTORS / 2048 ))
     FILL_MIB=$(( SIZE_MIB - UD_MIB ))
     [ "$FILL_MIB" -gt 0 ] || { echo "parity-init: image too small for the user-data region" >&2; exit 2; }
-    # Data members hold 0x5A; the parity member holds 0x33, which is NOT
-    # the XOR of the data chunks (0x5A for an odd data-chunk count, 0x00
-    # for an even one).  A pass that did nothing therefore fails both the
-    # degraded-read check and the host media check.
-    echo "==> filling ${FILL_MIB} MiB of user data: data members 0x5A, parity member 0x33"
-    idx=0
-    for img in "${IMAGES[@]}"; do
-        fill_byte='\132'
-        if [ $(( idx + 1 )) -eq "$MEMBERS" ]; then
-            fill_byte='\063'
-        fi
-        dd if=/dev/zero bs=1M count="$FILL_MIB" 2>/dev/null | tr '\000' "$fill_byte" | \
-            dd of="$img" bs=1M seek="$UD_MIB" conv=notrunc 2>/dev/null
-        idx=$(( idx + 1 ))
-    done
-    # md5 of 4 MiB of 0x5A — the guest reads that region back after failing a
-    # data member.  The host checks the parity member on media against the
-    # expected XOR pattern for this member count.
+    # Seed each data chunk with a member-, row- and in-chunk-varying
+    # pattern; the parity member gets the bitwise complement of the expected
+    # XOR, so stale bytes differ from the correct parity at every position.
+    echo "==> filling ${FILL_MIB} MiB of user data with member-, row- and byte-varying seed patterns"
+    python3 - "$UD_MIB" "$FILL_MIB" "$MEMBERS" "$CHUNK_SECTORS" "${IMAGES[@]}" <<'PY'
+import sys
+ud_mib = int(sys.argv[1])
+fill_mib = int(sys.argv[2])
+members = int(sys.argv[3])
+chunk_bytes = int(sys.argv[4]) * 512
+images = sys.argv[5:]
+total = fill_mib * 1024 * 1024
+blocks = [bytes(((i * 7 + b) & 0xff) for i in range(256))
+          for b in range(256)]
+complement = bytes(x ^ 0xff for x in range(256))
+files = [open(p, "r+b") for p in images]
+try:
+    for f in files:
+        f.seek(ud_mib * 1024 * 1024)
+    done = 0
+    while done < total:
+        row = done // chunk_bytes
+        n = min(chunk_bytes, total - done)
+        reps = (n + 255) // 256
+        data_blocks = []
+        for m in range(members - 1):
+            base = (row * 37 + m * 53 + 17) & 0xff
+            blk = blocks[base]
+            data_blocks.append(blk)
+            files[m].write((blk * reps)[:n])
+        xor_block = data_blocks[0]
+        for blk in data_blocks[1:]:
+            xor_block = bytes(x ^ y for x, y in zip(xor_block, blk))
+        stale_block = xor_block.translate(complement)
+        files[members - 1].write((stale_block * reps)[:n])
+        done += n
+finally:
+    for f in files:
+        f.close()
+PY
     CAP_SECTORS="$(echo "$MKMETA_OUT" | awk -F= '/^capacity_sectors=/ {print $2}')"
     [ -n "$CAP_SECTORS" ] || { echo "parity-init: no capacity_sectors from the writer" >&2; exit 1; }
     PARITY_ROW_SECTORS=$(( CHUNK_SECTORS * (MEMBERS - 1) ))
-    INIT_ROWS=$(( (CAP_SECTORS + PARITY_ROW_SECTORS - 1) / PARITY_ROW_SECTORS ))
+    [ $(( CAP_SECTORS % PARITY_ROW_SECTORS )) -eq 0 ] || {
+        echo "parity-init: capacity is not a whole number of rows" >&2
+        exit 2
+    }
+    INIT_ROWS=$(( CAP_SECTORS / PARITY_ROW_SECTORS ))
     # Wait budget from the row count, the guest's 20 ms per-row delay and a
     # generous I/O margin (slow TCG, large chunk-index choices).
     PARITY_INIT_WAIT_S=$(( INIT_ROWS * 20 / 1000 + 240 ))
-    PARITY_INIT_MD5="$(python3 -c "import hashlib; print(hashlib.md5(b'\\x5a'*(4*1024*1024)).hexdigest())")"
-    if [ $(( (MEMBERS - 1) % 2 )) -ne 0 ]; then
-        PARITY_BYTE=0x5a
-    else
-        PARITY_BYTE=0x00
-    fi
-    PARITY_EXPECT_MD5="$(python3 -c "import hashlib,sys; b=int(sys.argv[1],0); print(hashlib.md5(bytes([b])*(4*1024*1024)).hexdigest())" "$PARITY_BYTE")"
-    # Also verify the last row's parity chunk on media, so a pass that stops
-    # after the early rows cannot pass the host check.
-    PARITY_LAST_ROW_LBA=$(( (INIT_ROWS - 1) * CHUNK_SECTORS ))
-    PARITY_LAST_MD5="$(python3 -c "import hashlib,sys; b=int(sys.argv[1],0); n=int(sys.argv[2]); print(hashlib.md5(bytes([b])*n).hexdigest())" "$PARITY_BYTE" "$(( CHUNK_SECTORS * 512 ))")"
+    # Expected md5 of the 4 MiB logical region at 16 MiB, built from the same
+    # seed formula.  The guest reads it back after failing data member 0.
+    PARITY_INIT_MD5="$(python3 - "$CHUNK_SECTORS" "$MEMBERS" <<'PY'
+import hashlib, sys
+chunk_bytes = int(sys.argv[1]) * 512
+members = int(sys.argv[2])
+blocks = [bytes(((i * 7 + b) & 0xff) for i in range(256))
+          for b in range(256)]
+def pattern(base, off, n):
+    blk = blocks[base & 0xff]
+    start = off % 256
+    rot = blk[start:] + blk[:start]
+    return (rot * ((n + 255) // 256))[:n]
+start = 16 * 1024 * 1024
+length = 4 * 1024 * 1024
+row_bytes = chunk_bytes * (members - 1)
+h = hashlib.md5()
+pos = 0
+while pos < length:
+    off_abs = start + pos
+    row = off_abs // row_bytes
+    off = off_abs % row_bytes
+    col = off // chunk_bytes
+    within = off % chunk_bytes
+    n = min(length - pos, chunk_bytes - within)
+    h.update(pattern(row * 37 + col * 53 + 17, within, n))
+    pos += n
+print(h.hexdigest())
+PY
+)"
 fi
 
 # ----------------------------------------------------------------------------
@@ -437,28 +481,38 @@ if [ "$verdict_pass" = 1 ]; then
     fi
     if [ "$PARITY_INIT" = 1 ]; then
         UD_SECTORS="$(echo "$MKMETA_OUT" | awk -F= '/^userdata_offset_sectors=/ {print $2}')"
-        PARITY_IMG="${IMAGES[$((MEMBERS - 1))]}"
-        got="$(dd if="$PARITY_IMG" bs=512 \
-            skip=$(( UD_SECTORS + 16 * 2048 )) count=8192 2>/dev/null \
-            | md5sum | cut -d' ' -f1)"
-        if [ "$got" != "$PARITY_EXPECT_MD5" ]; then
-            echo "==> FAIL — parity member user data at 16 MiB is not the initialised XOR pattern (got $got, want $PARITY_EXPECT_MD5)"
+        if ! python3 - "$UD_SECTORS" "$INIT_ROWS" "$CHUNK_SECTORS" "$MEMBERS" "${IMAGES[@]}" <<'PY'
+import sys
+ud = int(sys.argv[1])
+rows = int(sys.argv[2])
+chunk_bytes = int(sys.argv[3]) * 512
+members = int(sys.argv[4])
+images = sys.argv[5:]
+files = [open(p, "rb") for p in images]
+try:
+    for f in files:
+        f.seek(ud * 512)
+    for row in range(rows):
+        data = [f.read(chunk_bytes) for f in files]
+        for m, d in enumerate(data):
+            if len(d) != chunk_bytes:
+                sys.exit(f"short read at row {row} member {m}")
+        want = int.from_bytes(data[0], "little")
+        for d in data[1:members - 1]:
+            want ^= int.from_bytes(d, "little")
+        if want != int.from_bytes(data[members - 1], "little"):
+            sys.exit(f"parity mismatch at row {row}")
+finally:
+    for f in files:
+        f.close()
+PY
+        then
+            echo "==> FAIL — parity member does not match XOR of data chunks on media"
             trap - EXIT
             echo "==> artifacts kept in $WORKDIR"
             exit 1
         fi
-        echo "==> parity member holds the initialised parity pattern on media"
-        got_last="$(dd if="$PARITY_IMG" bs=512 \
-            skip=$(( UD_SECTORS + PARITY_LAST_ROW_LBA )) \
-            count="$CHUNK_SECTORS" 2>/dev/null \
-            | md5sum | cut -d' ' -f1)"
-        if [ "$got_last" != "$PARITY_LAST_MD5" ]; then
-            echo "==> FAIL — parity member last row at $PARITY_LAST_ROW_LBA is not the initialised XOR pattern (got $got_last, want $PARITY_LAST_MD5)"
-            trap - EXIT
-            echo "==> artifacts kept in $WORKDIR"
-            exit 1
-        fi
-        echo "==> parity member last row holds the initialised parity pattern on media"
+        echo "==> parity member matches XOR of data chunks on media for all $INIT_ROWS rows"
     fi
     echo "==> PASS"
     grep "rcraid-test:" "$CONSOLE_LOG" | sed 's/^/    /'

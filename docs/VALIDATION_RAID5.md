@@ -134,16 +134,17 @@ QEMU rig check (passes 2026-12-29):
     --level raid5 --members 4 --size-mib 640 --parity-init
 ```
 
-The host fills every data member's user-data region with `0x5A` and the
-parity member's with `0x33` before boot. `0x33` is never the XOR of the data
-chunks (`0x5A` for an odd data-chunk count, `0x00` for an even one), so a
-pass that did nothing fails. The guest asserts `state=initialising`, `ro=1`
-and that a write fails; waits for `parity_init=done` and `ro=0`; runs the
-full-row/RMW write test; then fails data member 0 and checks that a degraded
-read of an untouched 4 MiB region returns the original `0x5A` bytes (md5).
-The host also reads the parity member's media at 16 MiB and checks it matches
-the expected XOR pattern (`0x5A` for 4 members). The existing
-`raid5-parity-write` scenario still passes with the init pass in front.
+Before boot the host fills each data member's user-data region with a
+member- and row-dependent seed pattern, and the parity member with a stale
+row-dependent pattern that is not the XOR of the data chunks. The guest
+asserts `state=initialising`, `ro=1` and that a write fails; waits for
+`parity_init=done` and `ro=0`; runs the full-row/RMW write test; then fails
+data member 0 and checks that a degraded read of an untouched 4 MiB region
+returns the original volume bytes (md5). The host then reads every
+initialised row from all member images, XORs the data chunks and checks
+that the parity member matches, including the rows modified by the write
+test. The existing `raid5-parity-write` scenario still passes with the init
+pass in front.
 A system suspend stops the pass before the controller is quiesced and the last
 resume restarts it from row zero.
 
@@ -183,19 +184,21 @@ Paste the whole output for sign-off.
 
 | What | How | Meaning |
 |---|---|---|
-| State | `cat /sys/block/rcraid0/rcraid/state` | RAID5 is `initialising`, `optimal`, `degraded` or `resyncing`; one failed member stays readable, writes are refused until rebuilt |
+| State | `cat /sys/block/rcraid0/rcraid/state` | RAID5 is `initialising`, `optimal`, `degraded` or `resyncing`; one failed member leaves the volume degraded: surviving data members are directly readable, missing-member reconstruction and rebuild require valid parity, and writes are refused |
 | Members | `cat /sys/block/rcraid0/rcraid/members` | one line per LD position |
 | Detail | `/sys/kernel/debug/rcraid/volume` | level, member count, per-member state |
-| Read-only | `blockdev --getro /dev/rcraid0` | `1` without the write opt-in, `0` with it |
+| Read-only | `blockdev --getro /dev/rcraid0` | `1` without the write opt-in, during parity initialisation, or after initialisation failure; `0` only after successful initialisation when the other write conditions pass |
 | Load record | `dmesg \| grep rc_volume_parse_logical_device` | raw DeviceType/counts/capacity/chunk |
 
 Without `parity_writes=1` (and a full-row-capable geometry) the volume stays
 read-only; `enable_writes=1` alone is not enough.
 
 **`fail_member` is supported on RAID 5 for one member.** The volume reports
-`degraded`, reconstructs reads from parity and refuses writes; a second failed
-member is fatal. Trigger a rebuild with `AMD_IOCTL_START_RESYNC` once the
-member is usable again.
+`degraded` and refuses writes; surviving data members remain directly
+readable, but reads of the missing member reconstruct from parity only when
+parity is valid. A second failed member is fatal. Trigger a rebuild with
+`AMD_IOCTL_START_RESYNC` once parity initialisation is done and the member is
+usable again; rebuild is refused while initialisation is running or failed.
 
 ## 0. Trust gate
 
