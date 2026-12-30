@@ -160,6 +160,10 @@ For status of work already done, see [`STATUS.md`](STATUS.md).
       can't see the drives. Add a passthrough ioctl (NVME_IOCTL_ADMIN_CMD)
       that proxies to the chosen member, or expose per-member sysfs
       attrs for SMART log (LID=0x02), temperature, wear.
+      *Partly done:* each NVMe adapter's `rcraid/temp` sysfs attr and a
+      registered hwmon sensor (`temp1_input`, millidegrees Celsius) read
+      the SMART/Health log's Composite Temperature (LID 0x02, bytes 1:2,
+      Kelvin). Full SMART log, wear, and the passthrough ioctl remain.
 
 - [ ] **Set Features at init: arbitration + interrupt coalescing**
       — minor perf, but Windows does them. FID 0x01 (Arbitration),
@@ -343,7 +347,8 @@ rebuild) being the definition of the category. The items below are what
       health, reset/latch state.
       *Resolved:* `/sys/block/rcraid0/rcraid/{state,members,resync_progress,fail_member}`
       plus the adapter-level `adapter_info` / `queue_stats` /
-      `doorbell_state` / `pending_requests` / `reset` attrs. Machine-readable
+      `doorbell_state` / `pending_requests` / `temp` / `reset` attrs, and a
+      per-adapter hwmon sensor for drive temperature. Machine-readable
       without log scraping, but only by polling.
 
 - [x] **`rcraidctl` CLI — won't fix in this tree (2026-12-03).** Same reasoning

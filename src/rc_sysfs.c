@@ -13,6 +13,7 @@
  */
 
 #include "rc_linux.h"
+#include <linux/hwmon.h>
 
 /*----------------------------------------------------------------------
  * Adapter attributes
@@ -221,14 +222,74 @@ static ssize_t pending_requests_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(pending_requests);
 
+static ssize_t temp_show(struct device *dev,
+                          struct device_attribute *attr,
+                          char *buf)
+{
+    struct pci_dev *pdev = to_pci_dev(dev);
+    struct rc_adapter *adapter = pci_get_drvdata(pdev);
+    int millidegc;
+    int ret;
+
+    if (!adapter)
+        return -ENODEV;
+
+    ret = rc_nvme_read_composite_temp(adapter, &millidegc);
+    if (ret)
+        return ret;
+
+    return sysfs_emit(buf, "%d\n", millidegc);
+}
+static DEVICE_ATTR_RO(temp);
+
 static struct attribute *rc_adapter_attrs[] = {
     &dev_attr_adapter_info.attr,
     &dev_attr_queue_stats.attr,
     &dev_attr_doorbell_state.attr,
     &dev_attr_bar_mapping.attr,
     &dev_attr_pending_requests.attr,
+    &dev_attr_temp.attr,
     &dev_attr_reset.attr,
     NULL,
+};
+
+/*----------------------------------------------------------------------
+ * Hwmon temperature sensor (temp1_input, millidegrees Celsius)
+ *----------------------------------------------------------------------*/
+
+static int rc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+                         u32 attr, int channel, long *val)
+{
+    struct rc_adapter *adapter = dev_get_drvdata(dev);
+    int millidegc;
+    int ret;
+
+    if (type != hwmon_temp || attr != hwmon_temp_input)
+        return -EOPNOTSUPP;
+    if (!adapter)
+        return -ENODEV;
+
+    ret = rc_nvme_read_composite_temp(adapter, &millidegc);
+    if (ret)
+        return ret;
+
+    *val = millidegc;
+    return 0;
+}
+
+static const struct hwmon_ops rc_hwmon_ops = {
+    .visible = 0444,
+    .read = rc_hwmon_read,
+};
+
+static const struct hwmon_channel_info * const rc_hwmon_info[] = {
+    HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
+    NULL
+};
+
+static const struct hwmon_chip_info rc_hwmon_chip_info = {
+    .ops = &rc_hwmon_ops,
+    .info = rc_hwmon_info,
 };
 
 static const struct attribute_group rc_adapter_attr_group = {
@@ -251,6 +312,24 @@ int rc_sysfs_create(struct rc_adapter *adapter)
         return ret;
     }
 
+    if (adapter->ctx.ctrl_mode == RC_CTRL_MODE_NVME) {
+        adapter->hwmon_dev =
+            hwmon_device_register_with_info(&adapter->pdev->dev, "rcraid",
+                                            adapter, &rc_hwmon_chip_info,
+                                            NULL);
+        if (IS_ERR(adapter->hwmon_dev)) {
+            ret = PTR_ERR(adapter->hwmon_dev);
+            adapter->hwmon_dev = NULL;
+            rc_printk(RC_WARN,
+                      "rc_sysfs_create: hwmon registration failed (%d) for adapter %d\n",
+                      ret, adapter->instance);
+        } else {
+            rc_printk(RC_INFO,
+                      "rc_sysfs_create: registered hwmon temp sensor for adapter %d\n",
+                      adapter->instance);
+        }
+    }
+
     rc_printk(RC_INFO, "rc_sysfs_create: created sysfs entries for adapter %d\n",
               adapter->instance);
 
@@ -259,6 +338,10 @@ int rc_sysfs_create(struct rc_adapter *adapter)
 
 void rc_sysfs_remove(struct rc_adapter *adapter)
 {
+    if (adapter->hwmon_dev) {
+        hwmon_device_unregister(adapter->hwmon_dev);
+        adapter->hwmon_dev = NULL;
+    }
     sysfs_remove_group(&adapter->pdev->dev.kobj, &rc_adapter_attr_group);
     rc_printk(RC_INFO, "rc_sysfs_remove: removed sysfs entries for adapter %d\n",
               adapter->instance);

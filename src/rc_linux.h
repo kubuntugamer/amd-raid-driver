@@ -384,6 +384,13 @@ struct rc_nvme_state {
     // this CID).  Read with READ_ONCE in dispatch hot paths.  Never cleared.
     bool              dead;
 
+    // Set when an admin command times out and the controller could not be
+    // confirmed stopped (CC.EN=0, CSTS.RDY=0).  A late completion may still
+    // DMA into that command's buffer, so callers must retain the buffer
+    // until a successful controller reset clears this flag.  Read with
+    // READ_ONCE.
+    bool              admin_dma_unsafe;
+
     // Serializes rc_nvme_admin_cmd so a timeout-issued Abort can't collide
     // with module teardown or with another timeout's admin issue.  Held
     // across SQE write + doorbell + CQE wait + CQ-head advance.
@@ -530,6 +537,7 @@ struct rc_adapter {
     struct device *dev;
     int instance;
     struct dentry *debugfs_dir;
+    struct device *hwmon_dev;		/* hwmon temp device, NULL if none */
 
     // PCI identity
     u16 vendor_id;
@@ -649,9 +657,16 @@ void rc_config_cleanup(void);
 #define RC_NVME_ADMIN_OP_CREATE_IO_SQ	0x01
 #define RC_NVME_ADMIN_OP_DELETE_IO_CQ	0x04
 #define RC_NVME_ADMIN_OP_CREATE_IO_CQ	0x05
+#define RC_NVME_ADMIN_OP_GET_LOG		0x02
 #define RC_NVME_ADMIN_OP_IDENTIFY	0x06
 #define RC_NVME_ADMIN_OP_ABORT		0x08
 #define RC_NVME_ADMIN_OP_SET_FEATURES	0x09
+
+/* Get Log Page SMART/Health Information log (LID 02h): 512 bytes,
+ * Composite Temperature at byte offset 1 (u16 little-endian, Kelvin). */
+#define RC_NVME_LOG_PAGE_SMART		0x02
+#define RC_NVME_LOG_SMART_BYTES		512
+#define RC_NVME_LOG_SMART_TEMP_OFF	1
 
 /* Feature IDs for Set Features (CDW10[7:0]). */
 #define RC_NVME_FID_VOLATILE_WRITE_CACHE 0x06	/* CDW11 bit0 = WCE */
@@ -986,6 +1001,8 @@ void         rc_nvme_early_init(struct rc_adapter *adapter);
 int          rc_nvme_init_controller(struct rc_adapter *adapter);
 void         rc_nvme_cleanup_controller(struct rc_adapter *adapter);
 int          rc_nvme_reset_controller(struct rc_adapter *adapter);
+int          rc_nvme_read_composite_temp(struct rc_adapter *adapter,
+					   int *millidegc);
 int          rc_nvme_pm_suspend_adapter(struct rc_adapter *adapter);
 int          rc_nvme_pm_resume_adapter(struct rc_adapter *adapter);
 irqreturn_t  rc_nvme_irq(struct rc_adapter *adapter);

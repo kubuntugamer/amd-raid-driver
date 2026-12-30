@@ -1237,6 +1237,8 @@ static void rc_nvme_free_admin_queues(struct rc_adapter *adapter)
 
 /* Copy an NVMe ASCII string field (space-padded, not NUL-terminated) into a
  * caller buffer of size len+1 and strip trailing spaces. */
+static bool rc_nvme_disable_dead_controller(struct rc_adapter *adapter);
+
 static void rc_nvme_ascii_field(const u8 *src, size_t len, char *dst)
 {
 	memcpy(dst, src, len);
@@ -1319,6 +1321,15 @@ static int __rc_nvme_admin_cmd_locked(struct rc_adapter *adapter,
 			rc_printk(RC_ERROR,
 				  "rc_nvme_admin_cmd: timeout waiting for CQE (opc=0x%02x CID=0x%x)\n",
 				  cmd->opc, expected_cid);
+			/* The command may still own the caller's DMA buffer (PRP1).
+			 * Stop the controller before returning so the caller can
+			 * free it safely; the rolling CID alone only rejects a late
+			 * CQE, it does not halt DMA.  Mark the adapter dead so new
+			 * submissions fail fast and the existing timeout/reset path
+			 * can recover it. */
+			WRITE_ONCE(nvme->dead, true);
+			if (!rc_nvme_disable_dead_controller(adapter))
+				WRITE_ONCE(nvme->admin_dma_unsafe, true);
 			return ret;
 		}
 
@@ -1369,7 +1380,10 @@ static int rc_nvme_admin_cmd(struct rc_adapter *adapter,
 	int ret;
 
 	mutex_lock(&nvme->admin_mutex);
-	ret = __rc_nvme_admin_cmd_locked(adapter, cmd, out_result);
+	if (READ_ONCE(nvme->dead))
+		ret = -ENODEV;
+	else
+		ret = __rc_nvme_admin_cmd_locked(adapter, cmd, out_result);
 	mutex_unlock(&nvme->admin_mutex);
 	return ret;
 }
@@ -1388,6 +1402,91 @@ static int rc_nvme_abort(struct rc_adapter *adapter, u16 sqid, u16 cid)
 	cmd.opc   = RC_NVME_ADMIN_OP_ABORT;
 	cmd.cdw10 = cpu_to_le32(((u32)cid << 16) | sqid);
 	return rc_nvme_admin_cmd(adapter, &cmd, NULL);
+}
+
+/* True when an admin command timed out and controller DMA could not be
+ * confirmed stopped, so its buffer must be retained rather than freed.
+ * A later successful reset clears admin_dma_unsafe. */
+static bool rc_nvme_admin_dma_retain(struct rc_adapter *adapter, int ret)
+{
+	if (ret != -ETIMEDOUT ||
+	    !READ_ONCE(adapter->ctx.nvme.admin_dma_unsafe))
+		return false;
+	rc_printk(RC_ERROR,
+		  "rc_nvme: %s controller stop unconfirmed after admin timeout — retaining DMA buffer\n",
+		  pci_name(adapter->pdev));
+	return true;
+}
+
+/* Read the drive's Composite Temperature from NVMe Admin Get Log Page
+ * 0x02 (SMART / Health Information).  The 512-byte log is fetched via the
+ * adapter's admin queue into a DMA-coherent buffer; bytes 1:2 hold the
+ * temperature in Kelvin (u16, little-endian), 0 = not reported.
+ *
+ * Returns 0 and stores millidegrees Celsius in *millidegc, or a negative
+ * errno (-EOPNOTSUPP for a non-NVMe adapter, -ENODEV when the controller
+ * is dead or the admin queues are not allocated, -ENODATA when the log
+ * reports temperature 0, -EIO on admin-command failure).  Process context
+ * only (takes admin_mutex and may sleep).
+ */
+int rc_nvme_read_composite_temp(struct rc_adapter *adapter, int *millidegc)
+{
+	struct rc_nvme_state *nvme;
+	struct device *dev;
+	struct rc_nvme_sqe cmd = {};
+	void *buf;
+	dma_addr_t buf_dma;
+	u16 kelvin;
+	int ret;
+
+	if (!adapter || !millidegc)
+		return -EINVAL;
+	if (adapter->ctx.ctrl_mode != RC_CTRL_MODE_NVME)
+		return -EOPNOTSUPP;
+
+	nvme = &adapter->ctx.nvme;
+	dev = &adapter->pdev->dev;
+
+	buf = dma_alloc_coherent(dev, RC_NVME_LOG_SMART_BYTES, &buf_dma,
+				 GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	memset(buf, 0, RC_NVME_LOG_SMART_BYTES);
+
+	cmd.opc   = RC_NVME_ADMIN_OP_GET_LOG;
+	cmd.nsid  = cpu_to_le32(0xffffffffu);
+	cmd.prp1  = cpu_to_le64(buf_dma);
+	/* CDW10: LID [7:0] = 0x02, NUMDL [31:16] = dwords - 1 (0-based).
+	 * CDW11 (NUMDU) stays 0: the whole 512-byte log fits in NUMDL. */
+	cmd.cdw10 = cpu_to_le32(RC_NVME_LOG_PAGE_SMART |
+				(((RC_NVME_LOG_SMART_BYTES / 4) - 1) << 16));
+
+	mutex_lock(&nvme->admin_mutex);
+	if (READ_ONCE(nvme->dead) || !nvme->admin_sq || !nvme->admin_cq) {
+		mutex_unlock(&nvme->admin_mutex);
+		ret = -ENODEV;
+		goto out_free;
+	}
+	ret = __rc_nvme_admin_cmd_locked(adapter, &cmd, NULL);
+	mutex_unlock(&nvme->admin_mutex);
+	if (ret)
+		goto out_free;
+
+	kelvin = le16_to_cpup((const __le16 *)((const u8 *)buf +
+						RC_NVME_LOG_SMART_TEMP_OFF));
+	if (!kelvin) {
+		ret = -ENODATA;
+		goto out_free;
+	}
+
+	/* 0 degC = 273.15 K = 273150 mdegC. */
+	*millidegc = (int)kelvin * 1000 - 273150;
+	ret = 0;
+
+out_free:
+	if (!rc_nvme_admin_dma_retain(adapter, ret))
+		dma_free_coherent(dev, RC_NVME_LOG_SMART_BYTES, buf, buf_dma);
+	return ret;
 }
 
 /* Submit a single Identify Controller (CNS=01h) admin command, poll for
@@ -1451,7 +1550,8 @@ static int rc_nvme_identify_controller(struct rc_adapter *adapter)
 	}
 
 out:
-	dma_free_coherent(dev, RC_NVME_IDENTIFY_BYTES, id_buf, id_dma);
+	if (!rc_nvme_admin_dma_retain(adapter, ret))
+		dma_free_coherent(dev, RC_NVME_IDENTIFY_BYTES, id_buf, id_dma);
 	return ret;
 }
 
@@ -1506,7 +1606,8 @@ static int rc_nvme_identify_namespace(struct rc_adapter *adapter, u32 nsid)
 	}
 
 out:
-	dma_free_coherent(dev, RC_NVME_IDENTIFY_BYTES, id_buf, id_dma);
+	if (!rc_nvme_admin_dma_retain(adapter, ret))
+		dma_free_coherent(dev, RC_NVME_IDENTIFY_BYTES, id_buf, id_dma);
 	return ret;
 }
 
@@ -1573,7 +1674,10 @@ static int rc_nvme_set_num_queues(struct rc_adapter *adapter, u16 requested)
 	int ret;
 
 	mutex_lock(&nvme->admin_mutex);
-	ret = __rc_nvme_set_num_queues_locked(adapter, requested);
+	if (READ_ONCE(nvme->dead))
+		ret = -ENODEV;
+	else
+		ret = __rc_nvme_set_num_queues_locked(adapter, requested);
 	mutex_unlock(&nvme->admin_mutex);
 	return ret;
 }
@@ -1632,7 +1736,10 @@ static int rc_nvme_enable_write_cache(struct rc_adapter *adapter)
 	int ret;
 
 	mutex_lock(&nvme->admin_mutex);
-	ret = __rc_nvme_enable_write_cache_locked(adapter);
+	if (READ_ONCE(nvme->dead))
+		ret = -ENODEV;
+	else
+		ret = __rc_nvme_enable_write_cache_locked(adapter);
 	mutex_unlock(&nvme->admin_mutex);
 	return ret;
 }
@@ -6796,18 +6903,23 @@ struct rc_volume_drain_ctx {
  * a late device DMA then hits unmapped IOVAs (IOMMU fault) or, without an
  * IOMMU, recycled pages (silent corruption of unrelated memory).  A later
  * auto/manual reset re-enables the controller from the EN=0 state.
- * Process context only (sleeps). */
-static void rc_nvme_disable_dead_controller(struct rc_adapter *adapter)
+ * Process context only (sleeps).
+ *
+ * Returns true when the controller is confirmed unable to DMA: device
+ * gone (CSTS=~0), or CC.EN cleared and CSTS.RDY observed 0.  Returns
+ * false if MMIO is unavailable or RDY stayed stuck at 1 — callers that
+ * are about to free DMA memory must retain it in that case. */
+static bool rc_nvme_disable_dead_controller(struct rc_adapter *adapter)
 {
 	void __iomem *base = adapter->ctx.mmio_base;
 	unsigned long deadline;
 	u32 csts, cc;
 
 	if (!base)
-		return;
+		return false;
 	csts = readl(base + RC_NVME_REG_CSTS);
 	if (csts == 0xffffffff)
-		return;		/* device gone — it can't DMA anything */
+		return true;	/* device gone — it can't DMA anything */
 
 	cc = readl(base + RC_NVME_REG_CC);
 	if (cc & RC_NVME_CC_EN)
@@ -6820,12 +6932,12 @@ static void rc_nvme_disable_dead_controller(struct rc_adapter *adapter)
 	for (;;) {
 		csts = readl(base + RC_NVME_REG_CSTS);
 		if (csts == 0xffffffff || !(csts & RC_NVME_CSTS_RDY))
-			return;
+			return true;
 		if (time_after(jiffies, deadline)) {
 			rc_printk(RC_ERROR,
-				  "rc_nvme_disable_dead_controller: %s CSTS.RDY stuck at 1 (CSTS=0x%08x) — reclaiming DMA anyway\n",
+				  "rc_nvme_disable_dead_controller: %s CSTS.RDY stuck at 1 (CSTS=0x%08x) — DMA stop unconfirmed\n",
 				  pci_name(adapter->pdev), csts);
-			return;
+			return false;
 		}
 		msleep(1);
 	}
@@ -9926,6 +10038,7 @@ int rc_nvme_reset_controller(struct rc_adapter *adapter)
 		}
 	}
 
+	WRITE_ONCE(nvme->admin_dma_unsafe, false);
 	WRITE_ONCE(nvme->dead, false);
 	/* A successful reset (auto or manual) re-enables future auto-reset
 	 * attempts.  If the controller dies again later, .timeout will get
