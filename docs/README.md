@@ -279,11 +279,19 @@ as `install-livecd.sh`), so do the same instead of assuming
 
 ```sh
 # Find and mount the target root: the array partition with /etc/os-release.
+# Start from an empty /mnt so an unrelated mount cannot be mistaken for it.
+sudo umount /mnt 2>/dev/null || true
+root=""
 for p in /dev/rcraid0p*; do
     sudo mount "$p" /mnt 2>/dev/null || continue
-    [ -e /mnt/etc/os-release ] && { echo "target root: $p"; break; }
+    if [ -e /mnt/etc/os-release ]; then
+        root=$p
+        echo "target root: $p"
+        break
+    fi
     sudo umount /mnt
 done
+[ -n "$root" ] || { echo "ERROR: no /dev/rcraid0p* partition holds /etc/os-release; not continuing" >&2; exit 1; }
 
 # Copy the verifier into the target so it is there after boot, then run it.
 sudo mkdir -p /mnt/usr/local/sbin

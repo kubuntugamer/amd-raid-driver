@@ -203,7 +203,12 @@ corruption.
       `/etc/modprobe.d`, so pass the array's `safe_subsys_vendor` (the value
       recorded in `/etc/modprobe.d/rcraid.conf`) explicitly; without it the
       filter stays at 0 and an unrelated `1022:B000` controller can be
-      probed, so keep non-member controllers bound to `nvme`. The explicit
+      probed, so keep non-member controllers bound to `nvme`. If the array's
+      members have different subsystem vendors, no single nonzero filter
+      matches them all (`safe_subsys_vendor` rejects members whose vendor
+      differs), so pass `safe_subsys_vendor=0` instead, but only after
+      confirming that every non-member `1022:B000` controller is bound to
+      `nvme`; keep the vendor filter when all members share a vendor. The explicit
       `modprobe` after `rmmod` is needed because the members keep
       `driver_override=rcbottom` but lose their NVMe namespace, so
       `rcraid-bind` exits at its namespace check and never reaches its own
