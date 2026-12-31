@@ -545,24 +545,31 @@ static struct semaphore rc_volume_parity_lock;
  * given up and a confirmed fence isolates the member (dead, no pending
  * reset, dma_unsafe false), the volume is in a settled degraded state:
  * the dead member is never read or written, so ordinary contention
- * between degraded reads just waits for the holder to finish.  Returns
- * true when taken. */
-static bool rc_volume_parity_lock_take(void)
+ * between degraded reads just waits for the holder to finish.
+ *
+ * Returns BLK_STS_OK when taken.  When the wait is cut short it returns
+ * BLK_STS_RESOURCE if a dead member still has automatic recovery pending
+ * (the caller should requeue the request instead of failing it), or
+ * BLK_STS_IOERR if automatic recovery has given up with dma_unsafe still
+ * set (the member cannot be isolated, so the request must fail). */
+static blk_status_t rc_volume_parity_lock_take(void)
 {
 	for (;;) {
 		int i;
 
 		if (down_timeout(&rc_volume_parity_lock,
 				 msecs_to_jiffies(10)) == 0)
-			return true;
+			return BLK_STS_OK;
 		for (i = 0; i < rc_volume_member_count &&
 			    i < RC_VOLUME_MAX_MEMBERS; i++) {
 			struct rc_adapter *m = rc_volume_members[i];
 
-			if (m && READ_ONCE(m->ctx.nvme.dead) &&
-			    (!READ_ONCE(m->ctx.nvme.auto_reset_disabled) ||
-			     READ_ONCE(m->ctx.nvme.dma_unsafe)))
-				return false;
+			if (!m || !READ_ONCE(m->ctx.nvme.dead))
+				continue;
+			if (!READ_ONCE(m->ctx.nvme.auto_reset_disabled))
+				return BLK_STS_RESOURCE;
+			if (READ_ONCE(m->ctx.nvme.dma_unsafe))
+				return BLK_STS_IOERR;
 		}
 	}
 }
@@ -4903,7 +4910,12 @@ static blk_status_t rc_volume_parity_degraded_read(struct request *req)
 		return BLK_STS_IOERR;
 	}
 
-	if (!rc_volume_parity_lock_take()) {
+	st = rc_volume_parity_lock_take();
+	if (st != BLK_STS_OK) {
+		/* Pending recovery: let blk-mq retry once the reset finishes;
+		 * an abandoned recovery with dma_unsafe fails the read. */
+		if (st == BLK_STS_RESOURCE)
+			return st;
 		rc_printk(RC_ERROR,
 			  "rc_volume: degraded RAID5 read at lba %llu aborted — member recovery active or DMA stop unconfirmed (parity lock wait)\n",
 			  (unsigned long long)pos);
@@ -4978,7 +4990,7 @@ static blk_status_t rc_volume_parity_rmw_write(struct request *req,
 	    !chunk_bytes)
 		return BLK_STS_IOERR;
 
-	if (!rc_volume_parity_lock_take()) {
+	if (rc_volume_parity_lock_take() != BLK_STS_OK) {
 		rc_printk(RC_ERROR,
 			  "rc_volume_parity_rmw_write: member recovery active or DMA stop unconfirmed (parity lock wait) — rejected\n");
 		return BLK_STS_IOERR;
@@ -5182,7 +5194,7 @@ static blk_status_t rc_volume_dispatch_parity_write(
 	 * the queue once the resource frees, and nothing here does.  A busy
 	 * lock handed back that way parked a buffered write in
 	 * folio_wait_writeback forever — 2026-11-13, 3-member RAID 5. */
-	if (!rc_volume_parity_lock_take()) {
+	if (rc_volume_parity_lock_take() != BLK_STS_OK) {
 		rc_printk(RC_ERROR,
 			  "rc_volume_dispatch_parity_write: member recovery active or DMA stop unconfirmed (parity lock wait) — pos=%llu len=%u rejected\n",
 			  (u64)pos, nr_sectors);
@@ -6776,6 +6788,11 @@ static blk_status_t rc_volume_queue_rq(struct blk_mq_hw_ctx *hctx,
 				return BLK_STS_OK;
 			}
 			st = rc_volume_parity_degraded_read(req);
+			/* A pending member recovery only withheld the parity lock:
+			 * hand the read back before blk_mq_start_request() so blk-mq
+			 * retries it instead of failing it with an error. */
+			if (st == BLK_STS_RESOURCE)
+				return st;
 			blk_mq_start_request(req);
 			if (rc_volume_claim_completion(pdu))
 				blk_mq_end_request(req, st);
@@ -8929,7 +8946,7 @@ static int rc_volume_resync_fn(void *arg)
 				goto done;
 			}
 			live = (u32)atomic_read(&rc_volume_live_mask);
-			if (!rc_volume_parity_lock_take()) {
+			if (rc_volume_parity_lock_take() != BLK_STS_OK) {
 				rc_printk(RC_ERROR,
 					  "rc_volume_resync: member recovery active or DMA stop unconfirmed (parity lock wait) — aborting\n");
 				goto done;
