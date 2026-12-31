@@ -1346,15 +1346,22 @@ static int __rc_nvme_admin_cmd_locked(struct rc_adapter *adapter,
 			rc_printk(RC_ERROR,
 				  "rc_nvme_admin_cmd: timeout waiting for CQE (opc=0x%02x CID=0x%x)\n",
 				  cmd->opc, expected_cid);
-			/* The command may still own the caller's DMA buffer (PRP1).
+			/* A command that carries a DMA buffer (PRP1) may still
+			 * own the caller's memory when its CQE never arrives.
 			 * Stop the controller before returning so the caller can
 			 * free it safely; the rolling CID alone only rejects a late
 			 * CQE, it does not halt DMA.  Mark the adapter dead so new
 			 * submissions fail fast and the existing timeout/reset path
-			 * can recover it. */
-			WRITE_ONCE(nvme->dead, true);
-			if (!rc_nvme_disable_dead_controller(adapter))
-				WRITE_ONCE(nvme->dma_unsafe, true);
+			 * can recover it.  Commands with no buffer (Set Features,
+			 * Abort, ...) cannot touch caller memory, so leave the
+			 * controller running: a late CQE is dropped by CID, and an
+			 * optional command (e.g. write-cache enable) can continue
+			 * on live queues instead of forcing a reset to fail. */
+			if (cmd->prp1) {
+				WRITE_ONCE(nvme->dead, true);
+				if (!rc_nvme_disable_dead_controller(adapter))
+					WRITE_ONCE(nvme->dma_unsafe, true);
+			}
 			return ret;
 		}
 
@@ -9733,6 +9740,32 @@ static void rc_volume_sysfs_unregister(void)
  * mark the departing member dead, fail the in-flight I/O cleanly (drain
  * disables the dead controller first, per H-1), then dismantle the
  * gendisk + DMA pools.  No-op when the adapter never registered. */
+/* Removal cannot wait for a later reset to confirm a departing member's
+ * DMA stop: the caller frees the adapter, and the queue freeze/teardown
+ * waits for every retained request to end.  When the stop is still
+ * unconfirmed (dma_unsafe), clear the device's bus-master bit as a DMA
+ * fence, then complete the requests the drain retained for THIS member so
+ * their mappings can be unmapped. */
+static void rc_volume_remove_dma_fence(struct rc_adapter *adapter)
+{
+	struct rc_volume_drain_ctx ctx = {};
+	int i;
+
+	if (!READ_ONCE(adapter->ctx.nvme.dma_unsafe))
+		return;
+	pci_clear_master(adapter->pdev);
+	WRITE_ONCE(adapter->ctx.nvme.dma_unsafe, false);
+	if (!rc_volume_disk)
+		return;
+	for (i = 0; i < rc_volume_member_count && i < RC_VOLUME_MAX_MEMBERS;
+	     i++)
+		if (rc_volume_members[i] == adapter)
+			ctx.dead_mask = BIT(i);
+	if (ctx.dead_mask)
+		blk_mq_tagset_busy_iter(&rc_volume_tagset,
+					rc_volume_drain_iter, &ctx);
+}
+
 void rc_volume_remove_member(struct rc_adapter *adapter)
 {
 	bool keep_volume;
@@ -9811,6 +9844,7 @@ void rc_volume_remove_member(struct rc_adapter *adapter)
 		 * CQEs can no longer arrive). */
 		WRITE_ONCE(adapter->ctx.nvme.dead, true);
 		rc_volume_drain_dead();
+		rc_volume_remove_dma_fence(adapter);
 		rc_volume_teardown();
 		return;
 	}
@@ -9829,6 +9863,7 @@ void rc_volume_remove_member(struct rc_adapter *adapter)
 	 * a NULL slot is simply never dispatched to. */
 	WRITE_ONCE(adapter->ctx.nvme.dead, true);
 	rc_volume_drain_dead();
+	rc_volume_remove_dma_fence(adapter);
 
 	/* Freeze waits for every in-flight request to fully END (drain only
 	 * initiated their completion) — after this, no .complete/unmap path
