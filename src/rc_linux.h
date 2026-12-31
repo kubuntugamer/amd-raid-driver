@@ -384,6 +384,29 @@ struct rc_nvme_state {
     // this CID).  Read with READ_ONCE in dispatch hot paths.  Never cleared.
     bool              dead;
 
+    // Set when the controller could not be confirmed stopped (CC.EN=0,
+    // CSTS.RDY=0) after an admin timeout or during a dead-member drain.
+    // A late completion may still DMA into a mapped request or admin
+    // buffer, so the drain keeps those requests outstanding and callers
+    // retain the admin buffer until a successful controller reset clears
+    // this flag.  Read with READ_ONCE.
+    bool              dma_unsafe;
+
+    // Set once a PCI bus-master fence (cleared bus-master + no pending
+    // transaction, with FLR fallback) is confirmed for this adapter.
+    // While set, the device cannot touch host memory even if a later
+    // controller-disable attempt still sees CSTS.RDY=1, so drains must
+    // not set dma_unsafe again.  Cleared only when the reset path
+    // re-enables bus mastering.  Read with READ_ONCE.
+    bool              dma_fenced;
+
+    // Coherent admin buffers whose command timed out while dma_unsafe was
+    // set: the controller may still DMA into them, so they are parked here
+    // instead of freed.  Guarded by retained_lock; freed only after a reset,
+    // a bus-master fence, or controller teardown confirms DMA stopped.
+    struct list_head  retained_dma;
+    spinlock_t        retained_lock;
+
     // Serializes rc_nvme_admin_cmd so a timeout-issued Abort can't collide
     // with module teardown or with another timeout's admin issue.  Held
     // across SQE write + doorbell + CQE wait + CQ-head advance.
@@ -530,6 +553,7 @@ struct rc_adapter {
     struct device *dev;
     int instance;
     struct dentry *debugfs_dir;
+    struct device *hwmon_dev;		/* hwmon temp device, NULL if none */
 
     // PCI identity
     u16 vendor_id;
@@ -649,9 +673,27 @@ void rc_config_cleanup(void);
 #define RC_NVME_ADMIN_OP_CREATE_IO_SQ	0x01
 #define RC_NVME_ADMIN_OP_DELETE_IO_CQ	0x04
 #define RC_NVME_ADMIN_OP_CREATE_IO_CQ	0x05
+#define RC_NVME_ADMIN_OP_GET_LOG		0x02
 #define RC_NVME_ADMIN_OP_IDENTIFY	0x06
 #define RC_NVME_ADMIN_OP_ABORT		0x08
 #define RC_NVME_ADMIN_OP_SET_FEATURES	0x09
+
+/* Get Log Page SMART/Health Information log (LID 02h): 512 bytes.
+ * Multi-byte fields are little-endian; unless noted, counters are
+ * 128-bit unsigned integers. */
+#define RC_NVME_LOG_PAGE_SMART		0x02
+#define RC_NVME_LOG_SMART_BYTES		512
+#define RC_NVME_LOG_SMART_CRIT_WARN_OFF		0	/* u8, bit flags */
+#define RC_NVME_LOG_SMART_TEMP_OFF		1	/* u16, Kelvin */
+#define RC_NVME_LOG_SMART_AVAIL_SPARE_OFF	3	/* u8, percent */
+#define RC_NVME_LOG_SMART_AVAIL_SPARE_THRESH_OFF 4	/* u8, percent */
+#define RC_NVME_LOG_SMART_PCT_USED_OFF		5	/* u8, percent */
+#define RC_NVME_LOG_SMART_DATA_READ_OFF		32	/* u128, 512,000-byte units */
+#define RC_NVME_LOG_SMART_DATA_WRITTEN_OFF	48	/* u128, 512,000-byte units */
+#define RC_NVME_LOG_SMART_POWER_CYCLES_OFF	112	/* u128, count */
+#define RC_NVME_LOG_SMART_POWER_ON_HOURS_OFF	128	/* u128, hours */
+#define RC_NVME_LOG_SMART_UNSAFE_SHUTDOWNS_OFF	144	/* u128, count */
+#define RC_NVME_LOG_SMART_MEDIA_ERRORS_OFF	160	/* u128, count */
 
 /* Feature IDs for Set Features (CDW10[7:0]). */
 #define RC_NVME_FID_VOLATILE_WRITE_CACHE 0x06	/* CDW11 bit0 = WCE */
@@ -986,6 +1028,9 @@ void         rc_nvme_early_init(struct rc_adapter *adapter);
 int          rc_nvme_init_controller(struct rc_adapter *adapter);
 void         rc_nvme_cleanup_controller(struct rc_adapter *adapter);
 int          rc_nvme_reset_controller(struct rc_adapter *adapter);
+int          rc_nvme_read_smart_log(struct rc_adapter *adapter, u8 *log);
+int          rc_nvme_read_composite_temp(struct rc_adapter *adapter,
+					   int *millidegc);
 int          rc_nvme_pm_suspend_adapter(struct rc_adapter *adapter);
 int          rc_nvme_pm_resume_adapter(struct rc_adapter *adapter);
 irqreturn_t  rc_nvme_irq(struct rc_adapter *adapter);
