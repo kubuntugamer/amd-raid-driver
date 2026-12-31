@@ -7249,8 +7249,15 @@ static bool rc_volume_drain_iter(struct request *req, void *priv)
 		 * `dead` and run its rejoin check.  Marking FAILED here
 		 * makes that rejoin check see the drained failure and park
 		 * the recovered member NEEDS_RESYNC instead of leaving it
-		 * live and then failed with no path back to resync. */
-		rc_volume_member_mark_failed(i);
+		 * live and then failed with no path back to resync.
+		 *
+		 * RAID0 is the exception: with any member down the volume
+		 * failed every request, so nothing diverged.  Marking the
+		 * member FAILED here clears its live bit even though the
+		 * reset restores it LIVE only after the unquiesce, so I/O
+		 * held through the reset would fail with EIO. */
+		if (rc_volume_raid_level != RC_LDT_RAID0)
+			rc_volume_member_mark_failed(i);
 		if (atomic_dec_and_test(&pdu->members_pending))
 			last = true;
 	}
@@ -10974,12 +10981,51 @@ int rc_nvme_init_controller(struct rc_adapter *adapter)
 	}
 
 	/* Namespace inventory. Only NSID 1 is exercised — Identify Controller
-	 * reports NN=1 on the Crucial drives behind 1022:b000. */
+	 * reports NN=1 on the Crucial drives behind 1022:b000.  This command
+	 * also carries PRP1, so a timeout stops the controller and sets dead;
+	 * apply the same bounded restart-and-retry as Identify Controller, and
+	 * fail init if the stop stays unconfirmed (dma_unsafe) or the retry
+	 * leaves the controller dead. */
 	ret = rc_nvme_identify_namespace(adapter, 1);
-	if (ret)
-		rc_printk(RC_WARN,
-			  "rc_nvme_init_controller: identify namespace nsid=1 failed (%d)\n",
-			  ret);
+	if (ret) {
+		if (!READ_ONCE(nvme->dead)) {
+			rc_printk(RC_WARN,
+				  "rc_nvme_init_controller: identify namespace nsid=1 failed (%d)\n",
+				  ret);
+		} else if (READ_ONCE(nvme->dma_unsafe)) {
+			rc_printk(RC_ERROR,
+				  "rc_nvme_init_controller: identify namespace failed (%d) and DMA stop is unconfirmed — failing init\n",
+				  ret);
+			rc_nvme_cleanup_controller(adapter);
+			return -EIO;
+		} else {
+			rc_printk(RC_WARN,
+				  "rc_nvme_init_controller: identify namespace failed (%d) — restarting admin queue for one bounded retry\n",
+				  ret);
+			ret = rc_nvme_restart_admin_queue(adapter);
+			if (!ret) {
+				WRITE_ONCE(nvme->dead, false);
+				ret = rc_nvme_identify_namespace(adapter, 1);
+			}
+			if (READ_ONCE(nvme->dma_unsafe)) {
+				rc_printk(RC_ERROR,
+					  "rc_nvme_init_controller: identify namespace retry left DMA stop unconfirmed — failing init\n");
+				rc_nvme_cleanup_controller(adapter);
+				return -EIO;
+			}
+			if (ret && READ_ONCE(nvme->dead)) {
+				rc_printk(RC_ERROR,
+					  "rc_nvme_init_controller: controller did not recover after identify namespace timeout (%d) — failing init\n",
+					  ret);
+				rc_nvme_cleanup_controller(adapter);
+				return ret;
+			}
+			if (ret)
+				rc_printk(RC_WARN,
+					  "rc_nvme_init_controller: identify namespace still failed after recovery (%d)\n",
+					  ret);
+		}
+	}
 
 	/* Tell the controller how many I/O queue pairs we plan to use.  Per
 	 * NVMe spec this must happen before Create I/O CQ/SQ.  Request only
