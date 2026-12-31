@@ -1468,7 +1468,9 @@ static bool rc_nvme_admin_dma_retain(struct rc_adapter *adapter, int ret)
 static bool rc_nvme_pci_dma_fence(struct rc_adapter *adapter)
 {
 	pci_clear_master(adapter->pdev);
-	if (!pci_wait_for_pending_transaction(adapter->pdev)) {
+	/* pci_wait_for_pending_transaction() returns non-zero when no
+	 * transaction is pending (zero means one is still in flight). */
+	if (pci_wait_for_pending_transaction(adapter->pdev)) {
 		rc_printk(RC_NOTE,
 			  "rc_nvme_pci_dma_fence: %s bus-master cleared, no pending transaction\n",
 			  pci_name(adapter->pdev));
@@ -10230,6 +10232,12 @@ int rc_nvme_reset_controller(struct rc_adapter *adapter)
 			  pci_name(adapter->pdev), ret);
 		goto err_irq_disabled;
 	}
+
+	/* A previous rc_volume_fence_member() may have cleared bus mastering
+	 * after an unconfirmed stop.  The controller is confirmed stopped here;
+	 * re-enable bus mastering before restarting it so it can fetch the
+	 * admin and I/O queues this reset re-programs. */
+	pci_set_master(adapter->pdev);
 
 	/* DMA is confirmed stopped now (CC.EN=0, CSTS.RDY=0), so any
 	 * in-flight request the drain above left mapped because the stop was
