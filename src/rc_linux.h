@@ -392,6 +392,13 @@ struct rc_nvme_state {
     // this flag.  Read with READ_ONCE.
     bool              dma_unsafe;
 
+    // Coherent admin buffers whose command timed out while dma_unsafe was
+    // set: the controller may still DMA into them, so they are parked here
+    // instead of freed.  Guarded by retained_lock; freed only after a reset,
+    // a bus-master fence, or controller teardown confirms DMA stopped.
+    struct list_head  retained_dma;
+    spinlock_t        retained_lock;
+
     // Serializes rc_nvme_admin_cmd so a timeout-issued Abort can't collide
     // with module teardown or with another timeout's admin issue.  Held
     // across SQE write + doorbell + CQE wait + CQ-head advance.
