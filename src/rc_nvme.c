@@ -535,13 +535,17 @@ static struct rc_volume_rmw_buf rc_volume_rmw[RC_VOLUME_MAX_MEMBERS];
 static u32 rc_volume_rmw_bytes;
 static struct semaphore rc_volume_parity_lock;
 
-/* Take rc_volume_parity_lock, but stop waiting if any member's controller
- * is dead.  Recovery's blk_mq_quiesce_queue() waits for active dispatches,
- * and a dead member's in-flight request may hold this lock until the
- * recovery drain (or the block timeout) completes it: blocking here would
- * stall reset, or deadlock it while the stop is unconfirmed.  The volume is
- * degraded or failed while a member is dead, so callers reject the parity
- * operation instead of waiting for the dead member to come back.  Returns
+/* Take rc_volume_parity_lock, but stop waiting if a member's controller
+ * is dead while recovery is still pending (auto_reset_disabled is false)
+ * or its DMA stop is unconfirmed (dma_unsafe).  Recovery's
+ * blk_mq_quiesce_queue() waits for active dispatches, and a dead member's
+ * in-flight request may hold this lock until the recovery drain (or the
+ * block timeout) completes it: blocking here would stall reset, or
+ * deadlock it while the stop is unconfirmed.  Once automatic recovery has
+ * given up and a confirmed fence isolates the member (dead, no pending
+ * reset, dma_unsafe false), the volume is in a settled degraded state:
+ * the dead member is never read or written, so ordinary contention
+ * between degraded reads just waits for the holder to finish.  Returns
  * true when taken. */
 static bool rc_volume_parity_lock_take(void)
 {
@@ -555,7 +559,9 @@ static bool rc_volume_parity_lock_take(void)
 			    i < RC_VOLUME_MAX_MEMBERS; i++) {
 			struct rc_adapter *m = rc_volume_members[i];
 
-			if (m && READ_ONCE(m->ctx.nvme.dead))
+			if (m && READ_ONCE(m->ctx.nvme.dead) &&
+			    (!READ_ONCE(m->ctx.nvme.auto_reset_disabled) ||
+			     READ_ONCE(m->ctx.nvme.dma_unsafe)))
 				return false;
 		}
 	}
@@ -4892,7 +4898,7 @@ static blk_status_t rc_volume_parity_degraded_read(struct request *req)
 
 	if (!rc_volume_parity_lock_take()) {
 		rc_printk(RC_ERROR,
-			  "rc_volume: degraded RAID5 read at lba %llu aborted — dead member (parity lock wait)\n",
+			  "rc_volume: degraded RAID5 read at lba %llu aborted — member recovery active or DMA stop unconfirmed (parity lock wait)\n",
 			  (unsigned long long)pos);
 		return BLK_STS_IOERR;
 	}
@@ -4967,7 +4973,7 @@ static blk_status_t rc_volume_parity_rmw_write(struct request *req,
 
 	if (!rc_volume_parity_lock_take()) {
 		rc_printk(RC_ERROR,
-			  "rc_volume_parity_rmw_write: dead member (parity lock wait) — rejected\n");
+			  "rc_volume_parity_rmw_write: member recovery active or DMA stop unconfirmed (parity lock wait) — rejected\n");
 		return BLK_STS_IOERR;
 	}
 	if (rc_volume_fatal()) {
@@ -5171,7 +5177,7 @@ static blk_status_t rc_volume_dispatch_parity_write(
 	 * folio_wait_writeback forever — 2026-11-13, 3-member RAID 5. */
 	if (!rc_volume_parity_lock_take()) {
 		rc_printk(RC_ERROR,
-			  "rc_volume_dispatch_parity_write: dead member (parity lock wait) — pos=%llu len=%u rejected\n",
+			  "rc_volume_dispatch_parity_write: member recovery active or DMA stop unconfirmed (parity lock wait) — pos=%llu len=%u rejected\n",
 			  (u64)pos, nr_sectors);
 		return BLK_STS_IOERR;
 	}
@@ -8900,7 +8906,7 @@ static int rc_volume_resync_fn(void *arg)
 			live = (u32)atomic_read(&rc_volume_live_mask);
 			if (!rc_volume_parity_lock_take()) {
 				rc_printk(RC_ERROR,
-					  "rc_volume_resync: dead member (parity lock wait) — aborting\n");
+					  "rc_volume_resync: member recovery active or DMA stop unconfirmed (parity lock wait) — aborting\n");
 				goto done;
 			}
 			dst = rc_volume_rmw[target].va;
