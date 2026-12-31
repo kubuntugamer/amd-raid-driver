@@ -668,6 +668,11 @@ struct rc_volume_pdu {
 	 * (degraded success) from "everyone failed" (I/O error). */
 	atomic_t           acked;
 	atomic_t           err_members;
+	/* Bit i set = member i's err_members bit was synthesized by the
+	 * dead-member drain (not a real CQE).  The drain already failed
+	 * that member; finish_status must not call mark_failed on it again
+	 * after a reset rejoined it as NEEDS_RESYNC/RESYNCING. */
+	atomic_t           drained_members;
 	atomic_t           members_pending;
 	/* Resync write-generation accounting: set when this request was
 	 * counted in rc_volume_wgen_count[wgen] (RAID1 write/discard fan-out
@@ -754,6 +759,8 @@ static blk_status_t rc_volume_finish_status(struct request *req)
 {
 	struct rc_volume_pdu *pdu = blk_mq_rq_to_pdu(req);
 	unsigned long errs = (unsigned long)(unsigned int)atomic_read(&pdu->err_members);
+	unsigned long drained = (unsigned long)(unsigned int)atomic_read(&pdu->drained_members);
+	unsigned long fail_errs = errs & ~drained;
 	unsigned int mask = pdu->member_mask;
 	int i;
 
@@ -769,7 +776,7 @@ static blk_status_t rc_volume_finish_status(struct request *req)
 	 * the whole request. */
 	if ((rc_volume_raid_level == RC_LDT_RAID5 ||
 	     rc_volume_raid_level == RC_LDT_RAID6) && mask && errs) {
-		for_each_set_bit(i, &errs, RC_VOLUME_MAX_MEMBERS)
+		for_each_set_bit(i, &fail_errs, RC_VOLUME_MAX_MEMBERS)
 			rc_volume_member_mark_failed(i);
 		return BLK_STS_IOERR;
 	}
@@ -779,7 +786,7 @@ static blk_status_t rc_volume_finish_status(struct request *req)
 		return BLK_STS_IOERR;
 
 	if (pdu->op == REQ_OP_READ) {
-		for_each_set_bit(i, &errs, RC_VOLUME_MAX_MEMBERS)
+		for_each_set_bit(i, &fail_errs, RC_VOLUME_MAX_MEMBERS)
 			rc_volume_member_mark_failed(i);
 		return BLK_STS_IOERR;
 	}
@@ -796,7 +803,7 @@ static blk_status_t rc_volume_finish_status(struct request *req)
 			unsigned int subm = mask & (BIT(2 * c) | BIT(2 * c + 1));
 
 			if (subm && (errs & subm) == subm) {
-				for_each_set_bit(i, &errs, RC_VOLUME_MAX_MEMBERS)
+				for_each_set_bit(i, &fail_errs, RC_VOLUME_MAX_MEMBERS)
 					rc_volume_member_mark_failed(i);
 				return BLK_STS_IOERR;
 			}
@@ -808,12 +815,12 @@ static blk_status_t rc_volume_finish_status(struct request *req)
 		 * every write would otherwise stay "live" forever, with the
 		 * volume re-dispatching to it instead of being declared
 		 * down. */
-		for_each_set_bit(i, &errs, RC_VOLUME_MAX_MEMBERS)
+		for_each_set_bit(i, &fail_errs, RC_VOLUME_MAX_MEMBERS)
 			rc_volume_member_mark_failed(i);
 		return BLK_STS_IOERR;
 	}
 
-	for_each_set_bit(i, &errs, RC_VOLUME_MAX_MEMBERS)
+	for_each_set_bit(i, &fail_errs, RC_VOLUME_MAX_MEMBERS)
 		rc_volume_member_mark_failed(i);
 	printk_ratelimited(KERN_WARNING
 		"rcraid: %s: op=%u lba=%llu completed degraded (err_members=0x%lx of 0x%x) — data durable on surviving copy/mirror\n",
@@ -6622,6 +6629,7 @@ static blk_status_t rc_volume_queue_rq(struct blk_mq_hw_ctx *hctx,
 	pdu->eh_retries = 0;
 	atomic_set(&pdu->acked, 0);
 	atomic_set(&pdu->err_members, 0);
+	atomic_set(&pdu->drained_members, 0);
 	pdu->hctx_idx = (u8)(hctx->queue_num < RC_VOLUME_MAX_HCTX ?
 			     hctx->queue_num : 0xff);
 
@@ -7231,6 +7239,7 @@ static bool rc_volume_drain_iter(struct request *req, void *priv)
 		if (prev & BIT(i))
 			continue;	/* CQE already consumed for this member */
 		atomic_or(BIT(i), &pdu->err_members);
+		atomic_or(BIT(i), &pdu->drained_members);
 		if (!READ_ONCE(pdu->sc_sct))
 			WRITE_ONCE(pdu->sc_sct, RC_VOLUME_SC_DEAD);
 		/* Fail the member NOW rather than leaving it to
