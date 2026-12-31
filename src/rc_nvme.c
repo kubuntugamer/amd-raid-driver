@@ -1461,31 +1461,47 @@ static bool rc_nvme_admin_dma_retain(struct rc_adapter *adapter, int ret)
 }
 
 /* After clearing bus-master, wait for any transaction the device already
- * issued to finish.  If one is still pending, try a PCIe FLR to reset the
- * function.  Returns true only when no pending transaction remains (or the
- * reset succeeded), i.e. the device can no longer touch host memory.
- * Process context only (may sleep). */
+ * issued to finish.  If one is still pending, reset the function through
+ * pci_reset_function(): it checks that a supported reset method exists and
+ * saves/restores the PCI configuration around the reset.  pcie_flr() alone
+ * does neither.  Returns true only when no pending transaction remains (or
+ * the reset succeeded and bus-master stayed cleared), i.e. the device can
+ * no longer touch host memory.  Process context only (may sleep). */
 static bool rc_nvme_pci_dma_fence(struct rc_adapter *adapter)
 {
-	pci_clear_master(adapter->pdev);
+	struct pci_dev *pdev = adapter->pdev;
+	int ret;
+
+	pci_clear_master(pdev);
 	/* pci_wait_for_pending_transaction() returns non-zero when no
 	 * transaction is pending (zero means one is still in flight). */
-	if (pci_wait_for_pending_transaction(adapter->pdev)) {
+	if (pci_wait_for_pending_transaction(pdev)) {
 		rc_printk(RC_NOTE,
 			  "rc_nvme_pci_dma_fence: %s bus-master cleared, no pending transaction\n",
-			  pci_name(adapter->pdev));
+			  pci_name(pdev));
 		return true;
 	}
-	if (!pcie_flr(adapter->pdev)) {
-		rc_printk(RC_NOTE,
-			  "rc_nvme_pci_dma_fence: %s pending transaction cleared by PCIe FLR\n",
-			  pci_name(adapter->pdev));
-		return true;
+	ret = pci_reset_function(pdev);
+	if (ret) {
+		rc_printk(RC_ERROR,
+			  "rc_nvme_pci_dma_fence: %s device reset unavailable or failed (%d); pending transaction remains\n",
+			  pci_name(pdev), ret);
+		return false;
 	}
-	rc_printk(RC_ERROR,
-		  "rc_nvme_pci_dma_fence: %s pending transaction remains after bus-master clear and PCIe FLR failure\n",
-		  pci_name(adapter->pdev));
-	return false;
+	/* pci_reset_function() restores the saved PCI config, including
+	 * bus-master, and re-enables MSI/MSI-X and memory decode.  Clear
+	 * bus-master again so the fence stays in place until recovery. */
+	pci_clear_master(pdev);
+	if (!pci_wait_for_pending_transaction(pdev)) {
+		rc_printk(RC_ERROR,
+			  "rc_nvme_pci_dma_fence: %s pending transaction remains after reset\n",
+			  pci_name(pdev));
+		return false;
+	}
+	rc_printk(RC_NOTE,
+		  "rc_nvme_pci_dma_fence: %s pending transaction cleared by device reset\n",
+		  pci_name(pdev));
+	return true;
 }
 
 struct rc_retained_dma {
@@ -7321,49 +7337,59 @@ rc_volume_req_dma_unsafe_member(const struct rc_volume_pdu *pdu)
 }
 
 /* Clear the bus-master bit of a member whose DMA stop could not be
- * confirmed (`dma_unsafe`), wait for pending transactions (FLR fallback),
- * then complete the requests retained for it.  Used where no later reset
- * will confirm the stop: member removal, teardown, a permanently failed
- * auto-reset, or a timeout after auto-reset is already disabled.  Takes
- * the member's admin_mutex so it cannot race rc_nvme_reset_controller
- * (which holds it for the whole bring-up).  Process context only. */
-static void rc_volume_fence_member(struct rc_adapter *adapter)
+ * confirmed (`dma_unsafe`), wait for pending transactions (reset fallback),
+ * and only when isolation is confirmed complete the requests retained for
+ * it.  Used where no later reset will confirm the stop: member removal,
+ * teardown, a permanently failed auto-reset, or a timeout after auto-reset
+ * is already disabled.  Takes the member's admin_mutex so the decision and
+ * the drain are serialized with rc_nvme_reset_controller (which holds it
+ * for the whole bring-up); if a reset already resolved the episode the
+ * drain is skipped.  Returns true only when DMA isolation is confirmed.
+ * Process context only. */
+static bool rc_volume_fence_member(struct rc_adapter *adapter)
 {
 	struct rc_nvme_state *nvme = &adapter->ctx.nvme;
 	struct rc_volume_drain_ctx ctx = {};
+	bool fenced;
 	int i;
 
 	if (!READ_ONCE(nvme->dma_unsafe))
-		return;
+		return false;
 	mutex_lock(&nvme->admin_mutex);
-	if (READ_ONCE(nvme->dma_unsafe)) {
-		if (rc_nvme_pci_dma_fence(adapter)) {
-			WRITE_ONCE(nvme->dma_unsafe, false);
-			rc_nvme_free_retained_dma(adapter);
-			rc_printk(RC_ERROR,
-				  "rc_volume_fence_member: %s DMA stop unconfirmed — fenced before teardown\n",
-				  pci_name(adapter->pdev));
-		} else {
-			/* Bus-master clear and FLR both failed to confirm the
-			 * fence.  dma_unsafe stays set so no coherent DMA
-			 * buffer is freed; the retained requests are still
-			 * completed below so removal/teardown cannot wait
-			 * forever on them. */
-			rc_printk(RC_ERROR,
-				  "rc_volume_fence_member: %s DMA fence unconfirmed — completing requests and leaking DMA buffers\n",
-				  pci_name(adapter->pdev));
-		}
+	if (!READ_ONCE(nvme->dma_unsafe)) {
+		/* A concurrent reset already confirmed the stop and drained
+		 * this failure episode; do not drain the recovered member. */
+		mutex_unlock(&nvme->admin_mutex);
+		return false;
+	}
+	fenced = rc_nvme_pci_dma_fence(adapter);
+	if (!fenced) {
+		/* Bus-master clear and device reset both failed to confirm
+		 * the fence.  dma_unsafe stays set and the retained requests
+		 * stay mapped: ending them would unmap their scatterlists
+		 * while the device may still DMA into those pages. */
+		rc_printk(RC_ERROR,
+			  "rc_volume_fence_member: %s DMA fence unconfirmed — keeping DMA buffers and requests retained\n",
+			  pci_name(adapter->pdev));
+		mutex_unlock(&nvme->admin_mutex);
+		return false;
+	}
+	WRITE_ONCE(nvme->dma_unsafe, false);
+	rc_nvme_free_retained_dma(adapter);
+	rc_printk(RC_NOTE,
+		  "rc_volume_fence_member: %s DMA isolation confirmed — completing retained requests\n",
+		  pci_name(adapter->pdev));
+	if (rc_volume_disk) {
+		for (i = 0; i < rc_volume_member_count &&
+		     i < RC_VOLUME_MAX_MEMBERS; i++)
+			if (rc_volume_members[i] == adapter)
+				ctx.dead_mask = BIT(i);
+		if (ctx.dead_mask)
+			blk_mq_tagset_busy_iter(&rc_volume_tagset,
+						rc_volume_drain_iter, &ctx);
 	}
 	mutex_unlock(&nvme->admin_mutex);
-	if (!rc_volume_disk)
-		return;
-	for (i = 0; i < rc_volume_member_count && i < RC_VOLUME_MAX_MEMBERS;
-	     i++)
-		if (rc_volume_members[i] == adapter)
-			ctx.dead_mask = BIT(i);
-	if (ctx.dead_mask)
-		blk_mq_tagset_busy_iter(&rc_volume_tagset,
-					rc_volume_drain_iter, &ctx);
+	return true;
 }
 
 /* True when the request must stay outstanding (mappings and bounce
@@ -7381,8 +7407,15 @@ static bool rc_volume_timeout_retain(struct request *req,
 	if (!m)
 		return false;
 	if (READ_ONCE(m->ctx.nvme.auto_reset_disabled)) {
-		rc_volume_fence_member(m);
-		return false;
+		if (rc_volume_fence_member(m))
+			return false;
+		/* Isolation still unconfirmed: keep the request mapped and
+		 * re-arm the timer instead of ending it while DMA may still
+		 * be in flight against its pages. */
+		rc_printk(RC_ERROR,
+			  "rc_volume_timeout: tag=%u op=%u retained — %s DMA fence unconfirmed\n",
+			  req->tag, pdu->op, pci_name(m->pdev));
+		return true;
 	}
 	rc_printk(RC_ERROR,
 		  "rc_volume_timeout: tag=%u op=%u retained — %s DMA stop unconfirmed, retrying\n",
@@ -9936,12 +9969,10 @@ static void rc_volume_sysfs_unregister(void)
  * mark the departing member dead, fail the in-flight I/O cleanly (drain
  * disables the dead controller first, per H-1), then dismantle the
  * gendisk + DMA pools.  No-op when the adapter never registered. */
-/* Removal cannot wait for a later reset to confirm a member's DMA stop:
- * the caller frees the adapter, and the queue freeze/teardown waits for
- * every retained request to end.  Fence EVERY member with an unconfirmed
- * stop (not just the departing one — a request retained for another
- * member would hang the whole-volume wait too), then complete their
- * retained requests so their mappings can be unmapped. */
+/* Fence EVERY member with an unconfirmed stop (not just the departing
+ * one).  A confirmed fence completes that member's retained requests so
+ * teardown can finish; an unconfirmed fence leaves their mappings and
+ * buffers intact rather than freeing memory the device may still DMA. */
 static void rc_volume_remove_dma_fence(void)
 {
 	int i;
