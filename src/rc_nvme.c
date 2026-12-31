@@ -7233,6 +7233,15 @@ static bool rc_volume_drain_iter(struct request *req, void *priv)
 		atomic_or(BIT(i), &pdu->err_members);
 		if (!READ_ONCE(pdu->sc_sct))
 			WRITE_ONCE(pdu->sc_sct, RC_VOLUME_SC_DEAD);
+		/* Fail the member NOW rather than leaving it to
+		 * rc_volume_finish_status: a fan-out request whose other
+		 * member is still pending only runs finish_status after that
+		 * member completes, which can be AFTER a reset has cleared
+		 * `dead` and run its rejoin check.  Marking FAILED here
+		 * makes that rejoin check see the drained failure and park
+		 * the recovered member NEEDS_RESYNC instead of leaving it
+		 * live and then failed with no path back to resync. */
+		rc_volume_member_mark_failed(i);
 		if (atomic_dec_and_test(&pdu->members_pending))
 			last = true;
 	}
