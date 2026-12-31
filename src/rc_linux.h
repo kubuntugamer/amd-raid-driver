@@ -392,6 +392,14 @@ struct rc_nvme_state {
     // this flag.  Read with READ_ONCE.
     bool              dma_unsafe;
 
+    // Set once a PCI bus-master fence (cleared bus-master + no pending
+    // transaction, with FLR fallback) is confirmed for this adapter.
+    // While set, the device cannot touch host memory even if a later
+    // controller-disable attempt still sees CSTS.RDY=1, so drains must
+    // not set dma_unsafe again.  Cleared only when the reset path
+    // re-enables bus mastering.  Read with READ_ONCE.
+    bool              dma_fenced;
+
     // Coherent admin buffers whose command timed out while dma_unsafe was
     // set: the controller may still DMA into them, so they are parked here
     // instead of freed.  Guarded by retained_lock; freed only after a reset,

@@ -1369,7 +1369,8 @@ static int __rc_nvme_admin_cmd_locked(struct rc_adapter *adapter,
 			 * on live queues instead of forcing a reset to fail. */
 			if (cmd->prp1) {
 				WRITE_ONCE(nvme->dead, true);
-				if (!rc_nvme_disable_dead_controller(adapter))
+				if (!rc_nvme_disable_dead_controller(adapter) &&
+				    !READ_ONCE(nvme->dma_fenced))
 					WRITE_ONCE(nvme->dma_unsafe, true);
 			}
 			return ret;
@@ -1478,6 +1479,7 @@ static bool rc_nvme_pci_dma_fence(struct rc_adapter *adapter)
 	/* pci_wait_for_pending_transaction() returns non-zero when no
 	 * transaction is pending (zero means one is still in flight). */
 	if (pci_wait_for_pending_transaction(pdev)) {
+		WRITE_ONCE(adapter->ctx.nvme.dma_fenced, true);
 		rc_printk(RC_NOTE,
 			  "rc_nvme_pci_dma_fence: %s bus-master cleared, no pending transaction\n",
 			  pci_name(pdev));
@@ -1502,6 +1504,7 @@ static bool rc_nvme_pci_dma_fence(struct rc_adapter *adapter)
 			  pci_name(pdev));
 		return false;
 	}
+	WRITE_ONCE(adapter->ctx.nvme.dma_fenced, true);
 	rc_printk(RC_NOTE,
 		  "rc_nvme_pci_dma_fence: %s pending transaction cleared by PCIe FLR\n",
 		  pci_name(pdev));
@@ -7293,7 +7296,8 @@ static void rc_volume_drain_dead(void)
 
 		if (!(ctx.dead_mask & BIT(i)) || !m)
 			continue;
-		if (!rc_nvme_disable_dead_controller(m)) {
+		if (!rc_nvme_disable_dead_controller(m) &&
+		    !READ_ONCE(m->ctx.nvme.dma_fenced)) {
 			WRITE_ONCE(m->ctx.nvme.dma_unsafe, true);
 			ctx.dead_mask &= ~BIT(i);
 			rc_printk(RC_ERROR,
@@ -10285,6 +10289,7 @@ int rc_nvme_reset_controller(struct rc_adapter *adapter)
 	 * re-enable bus mastering before restarting it so it can fetch the
 	 * admin and I/O queues this reset re-programs. */
 	pci_set_master(adapter->pdev);
+	WRITE_ONCE(nvme->dma_fenced, false);
 
 	/* DMA is confirmed stopped now (CC.EN=0, CSTS.RDY=0), so any
 	 * in-flight request the drain above left mapped because the stop was
@@ -10955,8 +10960,10 @@ void rc_nvme_cleanup_controller(struct rc_adapter *adapter)
 	 * rc_nvme_destroy_one_io_queue), so its queue DMA is about to be
 	 * freed while CC.EN may still be 1 — disable it first so it can't
 	 * DMA into freed memory. */
-	if (READ_ONCE(nvme->dead))
-		rc_nvme_disable_dead_controller(adapter);
+	if (READ_ONCE(nvme->dead) &&
+	    !rc_nvme_disable_dead_controller(adapter) &&
+	    !READ_ONCE(nvme->dma_fenced))
+		WRITE_ONCE(nvme->dma_unsafe, true);
 
 	/* If the stop is still unconfirmed (dma_unsafe), fence the device
 	 * before freeing any DMA memory: clear bus-master, wait for pending
@@ -10986,8 +10993,17 @@ void rc_nvme_cleanup_controller(struct rc_adapter *adapter)
 		cc = readl(base + RC_NVME_REG_CC);
 		if (cc != 0xffffffff && (cc & RC_NVME_CC_EN)) {
 			writel(cc & ~RC_NVME_CC_EN, base + RC_NVME_REG_CC);
-			rc_nvme_wait_csts(adapter, RC_NVME_CSTS_RDY, 0);
+			if (rc_nvme_wait_csts(adapter, RC_NVME_CSTS_RDY, 0) &&
+			    !READ_ONCE(nvme->dma_fenced))
+				WRITE_ONCE(nvme->dma_unsafe, true);
 		}
+	}
+	/* The final disable wait may just have marked the stop unconfirmed;
+	 * fence before freeing the admin queues, retaining them if the fence
+	 * cannot be confirmed. */
+	if (READ_ONCE(nvme->dma_unsafe) && rc_nvme_pci_dma_fence(adapter)) {
+		WRITE_ONCE(nvme->dma_unsafe, false);
+		rc_nvme_sweep_retained_dma(adapter);
 	}
 	rc_nvme_free_admin_queues(adapter);
 	/* Release retained buffers only when DMA is confirmed stopped (a
