@@ -1245,6 +1245,16 @@ static void rc_nvme_free_admin_queues(struct rc_adapter *adapter)
 	struct device *dev = &adapter->pdev->dev;
 	struct rc_nvme_state *nvme = &adapter->ctx.nvme;
 
+	/* The controller may still DMA into these queues when its stop is
+	 * unconfirmed: leak them rather than free under live DMA. */
+	if (READ_ONCE(nvme->dma_unsafe)) {
+		rc_printk(RC_ERROR,
+			  "rc_nvme_free_admin_queues: %s DMA stop unconfirmed — leaking admin queues\n",
+			  pci_name(adapter->pdev));
+		nvme->admin_sq = NULL;
+		nvme->admin_cq = NULL;
+		return;
+	}
 	if (nvme->admin_sq) {
 		dma_free_coherent(dev,
 				  (size_t)nvme->admin_sq_depth * RC_NVME_SQ_ENTRY_SIZE,
@@ -1450,6 +1460,32 @@ static bool rc_nvme_admin_dma_retain(struct rc_adapter *adapter, int ret)
 	return true;
 }
 
+/* After clearing bus-master, wait for any transaction the device already
+ * issued to finish.  If one is still pending, try a PCIe FLR to reset the
+ * function.  Returns true only when no pending transaction remains (or the
+ * reset succeeded), i.e. the device can no longer touch host memory.
+ * Process context only (may sleep). */
+static bool rc_nvme_pci_dma_fence(struct rc_adapter *adapter)
+{
+	pci_clear_master(adapter->pdev);
+	if (!pci_wait_for_pending_transaction(adapter->pdev)) {
+		rc_printk(RC_NOTE,
+			  "rc_nvme_pci_dma_fence: %s bus-master cleared, no pending transaction\n",
+			  pci_name(adapter->pdev));
+		return true;
+	}
+	if (!pcie_flr(adapter->pdev)) {
+		rc_printk(RC_NOTE,
+			  "rc_nvme_pci_dma_fence: %s pending transaction cleared by PCIe FLR\n",
+			  pci_name(adapter->pdev));
+		return true;
+	}
+	rc_printk(RC_ERROR,
+		  "rc_nvme_pci_dma_fence: %s pending transaction remains after bus-master clear and PCIe FLR failure\n",
+		  pci_name(adapter->pdev));
+	return false;
+}
+
 struct rc_retained_dma {
 	struct list_head node;
 	void *cpu;
@@ -1509,6 +1545,32 @@ static void rc_nvme_put_admin_dma(struct rc_adapter *adapter, void *cpu,
 	if (rc_nvme_retain_admin_dma(adapter, cpu, dma, size)) {
 		rc_printk(RC_WARN,
 			  "rc_nvme: %s failed to record retained DMA buffer — leaking %zu bytes\n",
+			  pci_name(adapter->pdev), size);
+		return;
+	}
+	/* A reset may have confirmed the stop and drained the list between our
+	 * dma_unsafe check and this add; sweep again in that case. */
+	if (!READ_ONCE(adapter->ctx.nvme.dma_unsafe))
+		rc_nvme_free_retained_dma(adapter);
+}
+
+/* Free an I/O queue's coherent SQ/CQ buffer, or retain it when the
+ * controller's DMA stop is unconfirmed (dma_unsafe). */
+static void rc_nvme_put_ioq_dma(struct rc_adapter *adapter, void *cpu,
+				dma_addr_t dma, size_t size)
+{
+	if (!cpu)
+		return;
+	if (!READ_ONCE(adapter->ctx.nvme.dma_unsafe)) {
+		dma_free_coherent(&adapter->pdev->dev, size, cpu, dma);
+		return;
+	}
+	rc_printk(RC_ERROR,
+		  "rc_nvme: %s controller stop unconfirmed — retaining I/O-queue DMA buffer\n",
+		  pci_name(adapter->pdev));
+	if (rc_nvme_retain_admin_dma(adapter, cpu, dma, size)) {
+		rc_printk(RC_WARN,
+			  "rc_nvme: %s failed to record retained I/O-queue buffer — leaking %zu bytes\n",
 			  pci_name(adapter->pdev), size);
 		return;
 	}
@@ -1998,9 +2060,9 @@ err_delete_cq:
 	cmd.cdw10 = cpu_to_le32(qid);
 	(void)rc_nvme_admin_cmd(adapter, &cmd, NULL);
 err_free_cq:
-	dma_free_coherent(dev, cq_bytes, q->cq, q->cq_dma);
+	rc_nvme_put_ioq_dma(adapter, q->cq, q->cq_dma, cq_bytes);
 err_free_sq:
-	dma_free_coherent(dev, sq_bytes, q->sq, q->sq_dma);
+	rc_nvme_put_ioq_dma(adapter, q->sq, q->sq_dma, sq_bytes);
 err_free_ctx:
 	kfree(q);
 	return ret;
@@ -2012,7 +2074,6 @@ err_free_ctx:
 static void rc_nvme_destroy_one_io_queue(struct rc_adapter *adapter,
 					 struct rc_nvme_io_queue *q)
 {
-	struct device *dev = &adapter->pdev->dev;
 	struct rc_nvme_state *nvme = &adapter->ctx.nvme;
 	struct rc_nvme_sqe cmd;
 	size_t sq_bytes, cq_bytes;
@@ -2042,7 +2103,7 @@ static void rc_nvme_destroy_one_io_queue(struct rc_adapter *adapter,
 			(void)rc_nvme_admin_cmd(adapter, &cmd, NULL);
 		}
 		sq_bytes = (size_t)q->sq_depth * RC_NVME_SQ_ENTRY_SIZE;
-		dma_free_coherent(dev, sq_bytes, q->sq, q->sq_dma);
+		rc_nvme_put_ioq_dma(adapter, q->sq, q->sq_dma, sq_bytes);
 		q->sq = NULL;
 	}
 	if (q->cq) {
@@ -2053,7 +2114,7 @@ static void rc_nvme_destroy_one_io_queue(struct rc_adapter *adapter,
 			(void)rc_nvme_admin_cmd(adapter, &cmd, NULL);
 		}
 		cq_bytes = (size_t)q->cq_depth * RC_NVME_CQ_ENTRY_SIZE;
-		dma_free_coherent(dev, cq_bytes, q->cq, q->cq_dma);
+		rc_nvme_put_ioq_dma(adapter, q->cq, q->cq_dma, cq_bytes);
 		q->cq = NULL;
 	}
 	kfree(q);
@@ -2326,6 +2387,7 @@ static int rc_nvme_write_lba(struct rc_adapter *adapter, u64 slba,
 static int rc_volume_create_disk(void);
 static void rc_volume_parse_logical_device(struct rc_adapter *adapter);
 static void rc_nvme_auto_reset_fn(struct work_struct *w);
+static void rc_volume_remove_dma_fence(void);
 void rc_volume_teardown(void);
 
 /* AMD RAIDCore metadata checksum (ported from rcraid.sys FUN_1400014ec).
@@ -7257,12 +7319,12 @@ rc_volume_req_dma_unsafe_member(const struct rc_volume_pdu *pdu)
 }
 
 /* Clear the bus-master bit of a member whose DMA stop could not be
- * confirmed (`dma_unsafe`), then complete the requests retained for it.
- * Used where no later reset will confirm the stop: member removal, a
- * permanently failed auto-reset, or a timeout after auto-reset is already
- * disabled.  Takes the member's admin_mutex so it cannot race
- * rc_nvme_reset_controller (which holds it for the whole bring-up).
- * Process context only. */
+ * confirmed (`dma_unsafe`), wait for pending transactions (FLR fallback),
+ * then complete the requests retained for it.  Used where no later reset
+ * will confirm the stop: member removal, teardown, a permanently failed
+ * auto-reset, or a timeout after auto-reset is already disabled.  Takes
+ * the member's admin_mutex so it cannot race rc_nvme_reset_controller
+ * (which holds it for the whole bring-up).  Process context only. */
 static void rc_volume_fence_member(struct rc_adapter *adapter)
 {
 	struct rc_nvme_state *nvme = &adapter->ctx.nvme;
@@ -7273,12 +7335,22 @@ static void rc_volume_fence_member(struct rc_adapter *adapter)
 		return;
 	mutex_lock(&nvme->admin_mutex);
 	if (READ_ONCE(nvme->dma_unsafe)) {
-		pci_clear_master(adapter->pdev);
-		WRITE_ONCE(nvme->dma_unsafe, false);
-		rc_nvme_free_retained_dma(adapter);
-		rc_printk(RC_ERROR,
-			  "rc_volume_fence_member: %s DMA stop unconfirmed — bus-master cleared as fence\n",
-			  pci_name(adapter->pdev));
+		if (rc_nvme_pci_dma_fence(adapter)) {
+			WRITE_ONCE(nvme->dma_unsafe, false);
+			rc_nvme_free_retained_dma(adapter);
+			rc_printk(RC_ERROR,
+				  "rc_volume_fence_member: %s DMA stop unconfirmed — fenced before teardown\n",
+				  pci_name(adapter->pdev));
+		} else {
+			/* Bus-master clear and FLR both failed to confirm the
+			 * fence.  dma_unsafe stays set so no coherent DMA
+			 * buffer is freed; the retained requests are still
+			 * completed below so removal/teardown cannot wait
+			 * forever on them. */
+			rc_printk(RC_ERROR,
+				  "rc_volume_fence_member: %s DMA fence unconfirmed — completing requests and leaking DMA buffers\n",
+				  pci_name(adapter->pdev));
+		}
 	}
 	mutex_unlock(&nvme->admin_mutex);
 	if (!rc_volume_disk)
@@ -8763,7 +8835,11 @@ static int rc_volume_resync_fn(void *arg)
 				goto done;
 			}
 			live = (u32)atomic_read(&rc_volume_live_mask);
-			down(&rc_volume_parity_lock);
+			if (!rc_volume_parity_lock_take()) {
+				rc_printk(RC_ERROR,
+					  "rc_volume_resync: DMA stop unconfirmed on a dead member — aborting\n");
+				goto done;
+			}
 			dst = rc_volume_rmw[target].va;
 			if (!dst) {
 				up(&rc_volume_parity_lock);
@@ -9265,6 +9341,13 @@ void rc_volume_teardown(void)
 	 * rc_volume_lock, so it either bailed or had its kthread caught by
 	 * rc_volume_resync_stop() just above. */
 	cancel_work_sync(&rc_volume_rebuild_work);
+
+	/* Fence every member whose DMA stop is unconfirmed before del_gendisk
+	 * waits for all in-flight requests to end.  Direct teardown callers
+	 * (module unload, DELETE) have no earlier member-removal fence, and
+	 * a request retained for one member would otherwise block the wait
+	 * forever.  Idempotent when a member removal already fenced. */
+	rc_volume_remove_dma_fence();
 
 	/* Remove the sysfs group BEFORE taking rc_volume_lock: kernfs
 	 * removal blocks until in-flight ->show()/->store() callbacks
@@ -10805,19 +10888,34 @@ int rc_nvme_init_controller(struct rc_adapter *adapter)
 
 void rc_nvme_cleanup_controller(struct rc_adapter *adapter)
 {
+	struct rc_nvme_state *nvme = &adapter->ctx.nvme;
 	void __iomem *base = adapter->ctx.mmio_base;
 
 	/* Cancel any in-flight or queued auto-reset before we start tearing
 	 * down — otherwise the work could race with destroy_io_queues and
 	 * try to re-bind queues we just freed. */
-	cancel_work_sync(&adapter->ctx.nvme.auto_reset_work);
+	cancel_work_sync(&nvme->auto_reset_work);
 
 	/* A dead-flagged controller gets no admin Delete commands (see
 	 * rc_nvme_destroy_one_io_queue), so its queue DMA is about to be
 	 * freed while CC.EN may still be 1 — disable it first so it can't
 	 * DMA into freed memory. */
-	if (READ_ONCE(adapter->ctx.nvme.dead))
+	if (READ_ONCE(nvme->dead))
 		rc_nvme_disable_dead_controller(adapter);
+
+	/* If the stop is still unconfirmed (dma_unsafe), fence the device
+	 * before freeing any DMA memory: clear bus-master, wait for pending
+	 * transactions, fall back to a PCIe FLR.  Only a confirmed fence
+	 * clears dma_unsafe; otherwise the frees below leak the buffers
+	 * instead of handing them back while the device may still DMA. */
+	if (READ_ONCE(nvme->dma_unsafe) && rc_nvme_pci_dma_fence(adapter)) {
+		WRITE_ONCE(nvme->dma_unsafe, false);
+		rc_nvme_free_retained_dma(adapter);
+	}
+	if (READ_ONCE(nvme->dma_unsafe))
+		rc_printk(RC_ERROR,
+			  "rc_nvme_cleanup_controller: %s DMA fence unconfirmed — leaking queue DMA\n",
+			  pci_name(adapter->pdev));
 
 	/* Tear down I/O queues *before* disabling the controller so the
 	 * Delete SQ / Delete CQ admin commands still go through. */
@@ -10837,9 +10935,11 @@ void rc_nvme_cleanup_controller(struct rc_adapter *adapter)
 		}
 	}
 	rc_nvme_free_admin_queues(adapter);
-	/* The caller disables the PCI device right after this; buffers
-	 * retained across an unconfirmed stop can now be released. */
-	rc_nvme_free_retained_dma(adapter);
+	/* Release retained buffers only when DMA is confirmed stopped (a
+	 * successful fence above).  With dma_unsafe still set they stay
+	 * leaked, never freed under possible DMA. */
+	if (!READ_ONCE(nvme->dma_unsafe))
+		rc_nvme_free_retained_dma(adapter);
 }
 
 /**
