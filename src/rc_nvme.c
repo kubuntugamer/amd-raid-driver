@@ -10782,6 +10782,43 @@ void rc_nvme_early_init(struct rc_adapter *adapter)
 	nvme->volume_slot = -1;
 }
 
+/* Restart the admin queue after a confirmed stop (CSTS.RDY=0) with the
+ * already-allocated SQ/CQ buffers, zeroing them and resetting head/tail/
+ * phase so the first CQE the controller posts is recognised.  Interrupts
+ * stay masked (the caller is in init), so completions are polled.  The
+ * caller must only call this after rc_nvme_disable_dead_controller()
+ * confirmed the stop and dma_unsafe is clear. */
+static int rc_nvme_restart_admin_queue(struct rc_adapter *adapter)
+{
+	void __iomem *base = adapter->ctx.mmio_base;
+	struct rc_nvme_state *nvme = &adapter->ctx.nvme;
+	u64 asq_rb, acq_rb;
+	u32 aqa, cc;
+
+	memset(nvme->admin_sq, 0,
+	       (size_t)nvme->admin_sq_depth * RC_NVME_SQ_ENTRY_SIZE);
+	memset(nvme->admin_cq, 0,
+	       (size_t)nvme->admin_cq_depth * RC_NVME_CQ_ENTRY_SIZE);
+	nvme->admin_sq_tail = 0;
+	nvme->admin_cq_head = 0;
+	nvme->admin_cq_phase = 1;
+
+	aqa = RC_NVME_AQA(nvme->admin_sq_depth, nvme->admin_cq_depth);
+	writel(aqa, base + RC_NVME_REG_AQA);
+	rc_nvme_writeq(nvme->admin_sq_dma, base, RC_NVME_REG_ASQ);
+	rc_nvme_writeq(nvme->admin_cq_dma, base, RC_NVME_REG_ACQ);
+	wmb();
+	asq_rb = rc_nvme_readq(base, RC_NVME_REG_ASQ);
+	acq_rb = rc_nvme_readq(base, RC_NVME_REG_ACQ);
+	if (asq_rb != nvme->admin_sq_dma || acq_rb != nvme->admin_cq_dma)
+		return -EIO;
+
+	cc = RC_NVME_CC_DEFAULT | RC_NVME_CC_EN;
+	writel(cc, base + RC_NVME_REG_CC);
+	wmb();
+	return rc_nvme_wait_csts(adapter, RC_NVME_CSTS_RDY, RC_NVME_CSTS_RDY);
+}
+
 int rc_nvme_init_controller(struct rc_adapter *adapter)
 {
 	void __iomem *base = adapter->ctx.mmio_base;
@@ -10889,12 +10926,52 @@ int rc_nvme_init_controller(struct rc_adapter *adapter)
 		  nvme->admin_sq_depth, nvme->admin_cq_depth, nvme->dstrd);
 
 	/* First real command — proves the admin queue plumbing works. Non-fatal
-	 * because reaching CSTS.RDY=1 is still progress worth keeping visible. */
+	 * because reaching CSTS.RDY=1 is still progress worth keeping visible.
+	 * A timed-out Identify stops the controller and sets dead first (DMA
+	 * safety), so restart the admin queue and retry once before giving up:
+	 * an isolated timeout must not turn into a fatal probe failure.  If
+	 * the stop is unconfirmed (dma_unsafe), do not touch the controller
+	 * and fail init instead. */
 	ret = rc_nvme_identify_controller(adapter);
-	if (ret)
-		rc_printk(RC_WARN,
-			  "rc_nvme_init_controller: identify controller failed (%d) — admin queue is up but the controller didn't answer cleanly\n",
-			  ret);
+	if (ret) {
+		if (!READ_ONCE(nvme->dead)) {
+			rc_printk(RC_WARN,
+				  "rc_nvme_init_controller: identify controller failed (%d) — admin queue is up but the controller didn't answer cleanly\n",
+				  ret);
+		} else if (READ_ONCE(nvme->dma_unsafe)) {
+			rc_printk(RC_ERROR,
+				  "rc_nvme_init_controller: identify controller failed (%d) and DMA stop is unconfirmed — failing init\n",
+				  ret);
+			rc_nvme_cleanup_controller(adapter);
+			return -EIO;
+		} else {
+			rc_printk(RC_WARN,
+				  "rc_nvme_init_controller: identify controller failed (%d) — restarting admin queue for one bounded retry\n",
+				  ret);
+			ret = rc_nvme_restart_admin_queue(adapter);
+			if (!ret) {
+				WRITE_ONCE(nvme->dead, false);
+				ret = rc_nvme_identify_controller(adapter);
+			}
+			if (READ_ONCE(nvme->dma_unsafe)) {
+				rc_printk(RC_ERROR,
+					  "rc_nvme_init_controller: identify retry left DMA stop unconfirmed — failing init\n");
+				rc_nvme_cleanup_controller(adapter);
+				return -EIO;
+			}
+			if (ret && READ_ONCE(nvme->dead)) {
+				rc_printk(RC_ERROR,
+					  "rc_nvme_init_controller: controller did not recover after identify timeout (%d) — failing init\n",
+					  ret);
+				rc_nvme_cleanup_controller(adapter);
+				return ret;
+			}
+			if (ret)
+				rc_printk(RC_WARN,
+					  "rc_nvme_init_controller: identify controller still failed after recovery (%d)\n",
+					  ret);
+		}
+	}
 
 	/* Namespace inventory. Only NSID 1 is exercised — Identify Controller
 	 * reports NN=1 on the Crucial drives behind 1022:b000. */
