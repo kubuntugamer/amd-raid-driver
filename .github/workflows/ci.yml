@@ -383,12 +383,18 @@ jobs:
         run: |
           # Pinned to a release tag: `master` drifts (new checks appear
           # unannounced) and a failed fetch must fail the job, not silently
-          # produce an empty checkpatch.pl.
+          # produce an empty checkpatch.pl.  raw.githubusercontent.com
+          # rate-limits shared runner IPs with HTTP 429, so try git.kernel.org
+          # for the same tag before failing.
           ref=v6.15
-          base="https://raw.githubusercontent.com/torvalds/linux/$ref/scripts"
           mkdir -p scripts-cp
           for f in checkpatch.pl const_structs.checkpatch spelling.txt; do
-            curl -fsSL "$base/$f" -o "scripts-cp/$f"
+            curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors \
+              "https://raw.githubusercontent.com/torvalds/linux/$ref/scripts/$f" \
+              -o "scripts-cp/$f" || \
+            curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors \
+              "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/scripts/$f?h=$ref" \
+              -o "scripts-cp/$f"
           done
           chmod +x scripts-cp/checkpatch.pl
       - name: Run checkpatch on the diff
