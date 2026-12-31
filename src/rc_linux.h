@@ -384,12 +384,13 @@ struct rc_nvme_state {
     // this CID).  Read with READ_ONCE in dispatch hot paths.  Never cleared.
     bool              dead;
 
-    // Set when an admin command times out and the controller could not be
-    // confirmed stopped (CC.EN=0, CSTS.RDY=0).  A late completion may still
-    // DMA into that command's buffer, so callers must retain the buffer
-    // until a successful controller reset clears this flag.  Read with
-    // READ_ONCE.
-    bool              admin_dma_unsafe;
+    // Set when the controller could not be confirmed stopped (CC.EN=0,
+    // CSTS.RDY=0) after an admin timeout or during a dead-member drain.
+    // A late completion may still DMA into a mapped request or admin
+    // buffer, so the drain keeps those requests outstanding and callers
+    // retain the admin buffer until a successful controller reset clears
+    // this flag.  Read with READ_ONCE.
+    bool              dma_unsafe;
 
     // Serializes rc_nvme_admin_cmd so a timeout-issued Abort can't collide
     // with module teardown or with another timeout's admin issue.  Held

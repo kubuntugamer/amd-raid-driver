@@ -163,8 +163,8 @@ For status of work already done, see [`STATUS.md`](STATUS.md).
       *Partly done:* each NVMe adapter's `rcraid/temp` attr, a registered
       hwmon sensor (`temp1_input`, millidegrees Celsius), and the
       `rcraid/smart_health` attr read the SMART/Health log (LID 0x02).
-      The latter formats the full health log as key-value lines. The
-      passthrough ioctl remains.
+      The latter formats selected SMART/Health fields as key-value lines.
+      The passthrough ioctl remains.
 
 - [ ] **Set Features at init: arbitration + interrupt coalescing**
       — minor perf, but Windows does them. FID 0x01 (Arbitration),
