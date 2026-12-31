@@ -212,10 +212,15 @@ and parity is valid. Rebuild is refused while initialisation is `running` or
 by itself prove parity is valid: it is the state of a firmware-created array
 whose parity is independently known to be good, but also of a driver-created
 array (`parity_create=1`) whose parity has never been built, and of a
-reassembly after an interrupted pass. Rebuild after `done` is safe. Rebuild
-after `none` is safe only for a firmware-created array whose parity is known
-to be valid; on a driver-created array or after an interrupted pass, run a
-`parity_writes=1` pass to `done` first.
+reassembly after an interrupted pass. Rebuild after `done` is safe when
+parity and the surviving members hold current data; the failed member may be
+stale — rebuild reconstructs it. Rebuild after `none` is safe only for a
+firmware-created array whose parity is known to be valid. On a driver-created
+array or after an interrupted pass, first confirm that every data member
+holds its current data, then run a `parity_writes=1` pass to `done`. If a
+data member may be stale and parity is not known valid, restore the array
+from backup. If a data member may be stale and parity is known valid, do not
+run the pass; fail that member and rebuild it from parity.
 
 ## 0. Trust gate
 
