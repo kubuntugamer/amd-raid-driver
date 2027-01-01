@@ -131,8 +131,10 @@ int main(int argc, char **argv)
 	}
 	dev = argv[1];
 	row = strtoul(argv[2], NULL, 0);
-	if (!row || (row & 4095) || row < 4 * 4096) {
-		fprintf(stderr, "row must be a multiple of 4096 and >= 16 KiB\n");
+	/* Step 4 starts 32 KiB before the row boundary; a smaller row would
+	 * move that write before base (row 0). */
+	if (!row || (row & 4095) || row < 8 * 4096) {
+		fprintf(stderr, "row must be a multiple of 4096 and >= 32 KiB\n");
 		return 2;
 	}
 	if (argc == 4) {

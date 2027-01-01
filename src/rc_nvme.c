@@ -8709,20 +8709,39 @@ static int rc_volume_create_disk(void)
 				  "rc_volume_create_disk: writes ENABLED\n");
 	}
 
-	ret = add_disk(rc_volume_disk);
-	if (ret)
-		goto err_put_disk;
-
-	rc_volume_sysfs_register();
-
 	/* RAID 5 with writes requested: build parity over the existing user
 	 * data before the first write.  The disk stays read-only (set above)
-	 * until the worker finishes. */
-	if (rc_volume_raid_level == RC_LDT_RAID5 &&
-	    rc_volume_parity_writes && rc_volume_enable_writes &&
-	    rc_volume_geometry_untrust_reason == NULL &&
-	    rc_volume_parity_write_capable())
-		rc_volume_parity_init_start(total_sectors);
+	 * until the worker finishes.  Mark the pass RUNNING before add_disk():
+	 * its partition scan reads the disk while the state would still be
+	 * NONE, and NONE is treated as valid parity (fixture-created array),
+	 * so a scan read of a missing member could reconstruct stale bytes. */
+	{
+		bool init_pending =
+			rc_volume_raid_level == RC_LDT_RAID5 &&
+			rc_volume_parity_writes && rc_volume_enable_writes &&
+			rc_volume_geometry_untrust_reason == NULL &&
+			rc_volume_parity_write_capable() &&
+			!rc_volume_tearing_down && total_sectors;
+
+		if (init_pending)
+			atomic_set(&rc_volume_parity_init_state,
+				   RC_PARITY_INIT_RUNNING);
+
+		ret = add_disk(rc_volume_disk);
+		if (ret) {
+			if (init_pending)
+				atomic_set(&rc_volume_parity_init_state,
+					   RC_PARITY_INIT_NONE);
+			goto err_put_disk;
+		}
+
+		rc_volume_sysfs_register();
+
+		/* On a start failure the worker publishes FAILED, so the state
+		 * is terminal and the disk stays read-only. */
+		if (init_pending)
+			rc_volume_parity_init_start(total_sectors);
+	}
 
 	rc_printk(RC_NOTE,
 		  "rc_volume_create_disk: /dev/%s up, %llu sectors (%llu MiB, %s)\n",

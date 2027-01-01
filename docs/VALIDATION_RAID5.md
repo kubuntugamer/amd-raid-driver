@@ -171,8 +171,10 @@ sudo ./scripts/validate-raid5.sh              # sampled reads, read-only checks
 sudo ./scripts/validate-raid5.sh --full-read  # also read the whole volume
 ```
 
-It never writes to the array. It does verify that a write is **refused**.
-Paste the whole output for sign-off.
+It never writes user data. In the default read-only load it does verify that
+a write is **refused**. The probe is skipped when `enable_writes` or
+`parity_writes` is non-zero or unreadable; in that case a passing read-only
+check does not prove a write was refused. Paste the whole output for sign-off.
 
 ## Preconditions
 
@@ -223,7 +225,9 @@ array or after an interrupted pass, first confirm that every data member
 holds its current data, then run a `parity_writes=1` pass to `done`. If a
 data member may be stale and parity is not known valid, restore the array
 from backup. If a data member may be stale and parity is known valid, do not
-run the pass; fail that member and rebuild it from parity.
+run the pass: reassemble with `parity_writes=0` so the pass cannot overwrite
+known-good parity, fail the suspect member, rebuild it from parity, confirm
+recovery, and only then re-enable parity initialisation.
 
 ## 0. Trust gate
 
