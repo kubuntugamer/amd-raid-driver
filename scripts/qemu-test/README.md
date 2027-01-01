@@ -5,9 +5,10 @@ RAIDCore metadata** — an array that can be created, corrupted, and
 destroyed freely, unlike the dev box's RAID0 (which is the rootfs).
 This is the development rig for RAID1 / failure-handling / rebuild work,
 and it is the CI `qemu-rig` gate: it runs on every push to `main` and
-every PR as seven scenarios — `raid0`, `raid1`, `raid1-degraded`,
-`raid1-degraded-boot`, `raid5-parity-write`, `raid5-parity-init` and the
-PRP-split pairs — each followed by the guest battery.
+every PR as eight scenarios — `raid0`, `raid1`, `raid1-degraded`,
+`raid1-degraded-boot`, `raid5-parity-write`, `raid5-parity-init`,
+`raid0-prp-split` and `raid10-prp-split` — each followed by the guest
+battery.
 
 ```sh
 # One-time: the Ubuntu kernel image is root-readable only

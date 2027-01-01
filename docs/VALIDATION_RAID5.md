@@ -124,7 +124,10 @@ dedicated parity member (`N-1`), then flushes it. The disk stays read-only
 and writes are refused until the pass finishes. Data chunks are only read; the
 pass runs at every assembly (state is in-memory, not persisted) and reports
 progress in `/sys/block/rcraid0/rcraid/state` (`initialising` → `optimal`, or
-`init-failed`), `/sys/block/rcraid0/rcraid/parity_init`
+`init-failed`). If a member fails during the pass, the worker aborts and
+`state` reports `degraded` rather than `init-failed`; check
+`/sys/block/rcraid0/rcraid/parity_init` for the initialisation failure and
+do not rely on `state` alone. `/sys/block/rcraid0/rcraid/parity_init`
 (`initialising <done>/<total> <pct>%`, `done`, `failed <err>`, `none`) and
 debugfs `rcraid/volume` (`parity_init:` line). `parity_init_delay_ms`
 (module parameter) throttles the pass; the test-only `parity_init_hold`

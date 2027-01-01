@@ -4774,8 +4774,22 @@ static int rc_volume_parity_init_fn(void *arg)
 		row++;
 		atomic64_set(&rc_volume_parity_init_cursor,
 			     min_t(u64, row * (u64)row_sectors, total));
-		if (rc_volume_parity_init_delay_ms)
-			msleep(rc_volume_parity_init_delay_ms);
+		if (rc_volume_parity_init_delay_ms) {
+			unsigned int left = rc_volume_parity_init_delay_ms;
+
+			/* Bounded sleep intervals so kthread_stop() is seen
+			 * promptly even with a large delay. */
+			while (left) {
+				unsigned int step = min_t(unsigned int, left, 100);
+
+				msleep(step);
+				left -= step;
+				if (kthread_should_stop()) {
+					ret = -ENODEV;
+					goto out;
+				}
+			}
+		}
 		cond_resched();
 	}
 
@@ -4837,7 +4851,8 @@ static void rc_volume_parity_init_start(u64 total_sectors)
 {
 	struct task_struct *t;
 
-	if (rc_volume_parity_init_thread || !total_sectors)
+	if (rc_volume_tearing_down || rc_volume_parity_init_thread ||
+	    !total_sectors)
 		return;
 	rc_volume_parity_init_total = total_sectors;
 	atomic64_set(&rc_volume_parity_init_cursor, 0);
@@ -5286,6 +5301,8 @@ out:
 			rc_volume_parity_init_error = -EIO;
 			atomic_set(&rc_volume_parity_init_state,
 				  RC_PARITY_INIT_FAILED);
+			if (rc_volume_disk)
+				set_disk_ro(rc_volume_disk, 1);
 			rc_printk(RC_ERROR,
 				  "rc_volume_parity_rmw_write: interrupted RMW leaves data/parity inconsistent — parity marked invalid; writes and degraded reconstruction refused until reinitialised\n");
 		}
