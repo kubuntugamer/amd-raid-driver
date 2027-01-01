@@ -202,6 +202,13 @@ This is the recommended path for a fresh array. `install-livecd.sh` runs
 in two phases around the normal OS installer — you don't reboot until the
 very end. Full walkthrough:
 
+> **⚠️ RAID 5 root installation is unsupported.** `install-livecd.sh`
+> refuses a RAID 5 root volume before it starts the graphical installer.
+> RAID 5 with `parity_writes=1` assembles read-only until the background
+> parity-initialisation pass finishes, and the installed initramfs/systemd
+> do not wait for that pass before mounting or remounting root. Use RAID 0,
+> RAID 1 or RAID 10 for the root volume.
+
 **1. Boot the live USB and enter the live desktop.**
 Flash a stock Ubuntu / Kubuntu / Debian ISO, boot it, and choose
 **Try** (the live session) — *not* Install yet. Connect to the network.
@@ -219,25 +226,26 @@ The script installs build tools, compiles the module against the live
 kernel, auto-detects your array members, binds them, and loads `rcraid`.
 When it prints that **`/dev/rcraid0` is up**, it pauses and waits for you.
 
-Members are found by the RAIDCore metadata at LBA `0x5000`, so the array is
-used exactly as the UEFI RAIDXpert2 utility left it — nothing is written to
-those disks, and the level is whatever the firmware recorded, RAID 10/5/6
-included. **The array has to exist before this script runs:** with no RAIDCore
-metadata on any disk there is nothing to install onto, and it stops and says
-so rather than writing anything. There are no disk or level menus and no
-install-time creation; the only userspace writer in this tree
-(`scripts/qemu-test/mkmeta.py`, RAID 0/1 only) exists for the QEMU rig, over
-blank images.
+Members are found by the RAIDCore metadata at LBA `0x5000`, so discovery
+uses the array exactly as the UEFI RAIDXpert2 utility left it and writes
+nothing to those disks. The level is whatever the firmware recorded,
+RAID 10/5/6 included. Loading RAID 5 with `enable_writes=1 parity_writes=1`
+starts a parity-initialisation pass that rewrites the parity member and leaves
+data chunks and firmware metadata unchanged; `parity_writes=1` alone does not
+start it because writes are off by default. **The array has to exist before this
+script runs:** with no RAIDCore metadata on any disk there is nothing to
+install onto, and it stops and says so rather than writing anything. There
+are no disk or level menus and no install-time creation; the only userspace
+writer in this tree (`scripts/qemu-test/mkmeta.py`, RAID 0/1 only) exists
+for the QEMU rig, over blank images.
 
 Once the volume is up the script states whether it is **writable for the
 level it found**. Read-only is a hard stop — no OS installer can write to
 it — and happens for RAID 6 (no write path) or when the driver refused to
-trust the geometry. A firmware RAID 5 volume assembles read-only until it is
-loaded with `parity_writes=1`, which the script does itself before
-continuing, so that level installs; parity is never initialised (partial-row
-writes, and full-row writes with non-page-aligned pages, only update old
-parity, so a written region can still have invalid parity until a full-row
-write on the full-row path regenerates it).
+trust the geometry. RAID 5 root installation is refused outright: the
+script stops before the installer because the boot path does not wait for
+the parity-initialisation pass. It also stops if `rcraid` will not unload,
+the array does not reassemble, or the volume is not writable.
 
 **3. Run the OS installer — leave this terminal open.**
 Launch the distro's installer from the live desktop (*Install Kubuntu*,
@@ -441,8 +449,11 @@ Full setup, troubleshooting, and the Secure-Boot / signing details are in
   read-modify-write and writes need the opt-in below. RAID 5 has an opt-in write path (`enable_writes=1 parity_writes=1`:
   full-row parity generation plus read-modify-write for partial rows),
   hardware-validated 2026-11-13 on a 4-member array stamped by this driver;
-  RAID 6 has none. RAID 5 also has hardware-validated degraded reads and a
-  manual parity rebuild (2026-11-13); while degraded it is read-only. Array creation and deletion are
+  RAID 6 has none. With writes enabled, assembly builds parity over the
+  existing data (`P = XOR(data)`) and keeps the volume read-only until that
+  pass completes (QEMU-verified 2026-12-29; no hardware run yet). RAID 5 also
+  has hardware-validated degraded reads and a manual parity rebuild
+  (2026-11-13); while degraded it is read-only. Array creation and deletion are
   **UEFI RAIDXpert2 only**: the driver's lab metadata writer is not an
   array-lifecycle tool and must never be pointed at firmware-managed members
   (issue #16). Vendor parity placement is settled against

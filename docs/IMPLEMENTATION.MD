@@ -227,9 +227,12 @@ For status of work already done, see [`STATUS.md`](STATUS.md).
       Hardware-validated on a 4-member 256 MiB fixture (64 MiB written, member
       failed, 64 MiB degraded readback, 85 MiB rebuild, optimal readback and
       new writes). Without `parity_writes=1` the volume stays read-only and the
-      installer's hard stop is unchanged. Still open: the write hole, parity
-      initialisation, automatic rebuild, a firmware-created
-      parity array, and vendor-written corroboration (issues #6 and #3).
+      installer's hard stop is unchanged. **Parity initialisation landed
+      2026-12-29:** with writes enabled, assembly runs a background pass that
+      writes P = XOR(data) for every row and keeps the volume read-only until
+      it completes (QEMU-verified; hardware run still owed). Still open: the
+      write hole, automatic rebuild, a firmware-created parity array, and
+      vendor-written corroboration (issues #6 and #3).
 
 - [x] **Replace / rebuild a failed drive** — moot for RAID0; needed
       for RAID1/5/10. Background rebuild kthread, progress in

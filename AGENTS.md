@@ -66,9 +66,11 @@ scripts/qemu-test/run-qemu-raid-test.sh --kver "$KVER" --kernel ./vmlinuz --leve
 2. **warnings** — no compiler warnings in `rc_*.c` / `rc_*.h` other than
    `-Wunused-parameter`.
 3. **qemu-rig** — boots the module against synthetic arrays for `raid0`,
-   `raid1`, `raid1-degraded`, `raid1-degraded-boot`, and
+   `raid1`, `raid1-degraded`, `raid1-degraded-boot`,
    `raid5-parity-write` (the opt-in RAID5 write path: full-row parity,
-   in-row/boundary/cross-row read-modify-write), then runs
+   in-row/boundary/cross-row read-modify-write) and `raid5-parity-init`
+   (parity built at assembly from stale user data, writes refused until it
+   completes, degraded read of the original data afterwards), then runs
    the guest battery: write/readback, module
    reload cycles, discard+rewrite, `mke2fs` (sub-page buffered writeback),
    and the stale-config-generation decoy.
@@ -111,7 +113,10 @@ The repo's automated review prompt enforces these; write code that passes it:
   offline encoder (`mkmeta.py`) emits RAID 0/1 only and stops with an
   explicit message for 10/5/6. The kernel writer emits RAID 0/1/10, and RAID 5
   only behind `parity_create=1` — metadata over members whose user area is
-  known empty, never data/parity initialisation. RAID 6 is never written.
+  known empty, never data/parity initialisation. (Separately, with
+  `enable_writes=1 parity_writes=1`, assembly runs a parity-initialisation
+  pass that writes P over the existing data before writes are accepted.)
+  RAID 6 is never written.
 
 ## Deployment status (do not contradict these claims)
 
@@ -119,7 +124,7 @@ The repo's automated review prompt enforces these; write code that passes it:
 |---|---|
 | RAID 0 / RAID 1 | Hardware-validated baseline, production-supported |
 | RAID 10 | Feature-complete; a 2×2 array stamped by this driver's lab writer was assembled and read on real hardware 2026-11-13, **but no firmware-created array-box run yet** (`docs/VALIDATION_RAID10.md` runbook exists; its results table is still empty, and the run is deferred until a scratch array exists) |
-| RAID 5 / RAID 6 | RAID 5: assemble/read, opt-in writes (`enable_writes=1 parity_writes=1`; full rows generate P, partial rows RMW under one lock), and **hardware-validated degraded reads + manual parity rebuild 2026-11-13**. One failed member leaves the volume `degraded` and read-only: reads reconstruct from P plus survivors, writes/discards are refused, and `START_RESYNC` rebuilds the member (64 MiB written, 64 MiB degraded readback, 85 MiB rebuild, optimal readback all passed on a 4-member 256 MiB driver-stamped array). No write-hole journal, no parity initialisation, no automatic rebuild, and state is in-memory only. RAID 6 writes/rebuild refused; read-only by default. DELETE removes parity LDs; RAID 5 CREATE behind `parity_create=1` (metadata only, erased members, lab use only — never firmware-managed members; issue #16). Layout settled against the vendor core, not yet corroborated on vendor-written data |
+| RAID 5 / RAID 6 | RAID 5: assemble/read, opt-in writes (`enable_writes=1 parity_writes=1`; full rows generate P, partial rows RMW under one lock), and **hardware-validated degraded reads + manual parity rebuild 2026-11-13**. One failed member leaves the volume `degraded` and read-only: reads reconstruct from P plus survivors, writes/discards are refused, and `START_RESYNC` rebuilds the member (64 MiB written, 64 MiB degraded readback, 85 MiB rebuild, optimal readback all passed on a 4-member 256 MiB driver-stamped array). With writes enabled, assembly builds parity over the existing data (`P = XOR(data)`) and keeps the volume read-only until that pass completes (QEMU-verified 2026-12-29, no hardware run yet). No write-hole journal, no automatic rebuild, and state is in-memory only. RAID 6 writes/rebuild refused; read-only by default. DELETE removes parity LDs; RAID 5 CREATE behind `parity_create=1` (metadata only, erased members, lab use only — never firmware-managed members; issue #16). Layout settled against the vendor core, not yet corroborated on vendor-written data |
 
 - RAID 5 `DeviceType` is `0x1BF5`, RAID 6 is `0x1BFA`. Level comes from the LD
   `DeviceType` alone — never infer it from member counts.

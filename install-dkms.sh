@@ -273,7 +273,7 @@ fi
 # matches the drive carrying / just as well as the members, so relying on it
 # would be relying on nothing.
 ROOT_BDF=""
-ROOT_SRC="$(findmnt -no SOURCE / 2>/dev/null || true)"
+ROOT_SRC="$(findmnt -no SOURCE --nofsroot / 2>/dev/null || true)"
 if [ -n "$ROOT_SRC" ] && [ -b "$ROOT_SRC" ]; then
     while read -r kname ktype; do
         [ "$ktype" = disk ] || continue
@@ -297,6 +297,56 @@ if [ -n "$ROOT_BDF" ] && [ -r "/sys/bus/pci/devices/$ROOT_BDF/subsystem_vendor" 
     echo "      them apart.  That is normal on a single-vendor box: the udev rule"
     echo "      and rcraid-bind gate on RAIDCore metadata at LBA 0x5000 instead and"
     echo "      leave this drive bound to nvme."
+fi
+# RAID 5 root installation is unsupported, and parity initialisation makes an
+# upgrade stricter: with parity_writes=1 the driver assembles a RAID 5 volume
+# read-only until the background parity pass finishes, and the installed
+# initramfs does not wait for that pass before remounting root.  Refuse an
+# upgrade that would put this combination on a running root filesystem.
+ROOT_ON_RCRAID=0
+if [ -n "${ROOT_SRC:-}" ] && [ -b "$ROOT_SRC" ]; then
+    while read -r kname ktype; do
+        [ "$ktype" = disk ] || continue
+        [ -n "$kname" ] || continue
+        case "$kname" in
+            rcraid*) ROOT_ON_RCRAID=1 ;;
+        esac
+        # Also match by the block driver name: the vendor driver may expose
+        # the array under a different disk name than this tree's rcraid0.
+        maj="$(cut -d: -f1 "/sys/block/$kname/dev" 2>/dev/null || true)"
+        if [ -n "$maj" ] && awk -v m="$maj" \
+            '$1 == m && $2 == "rcraid" { found = 1 } END { exit !found }' \
+            /proc/devices; then
+            ROOT_ON_RCRAID=1
+        fi
+    done < <(lsblk -nrso KNAME,TYPE "$ROOT_SRC" 2>/dev/null || true)
+fi
+if [ "$ROOT_ON_RCRAID" = 1 ]; then
+    ROOT_LEVEL="$(sed -n 's/^level:[[:space:]]*//p' \
+                  /sys/kernel/debug/rcraid/volume 2>/dev/null | \
+                  head -1 || true)"
+    ROOT_LEVEL="${ROOT_LEVEL^^}"
+    if [ -z "$ROOT_LEVEL" ]; then
+        cat >&2 <<'EOF'
+ERROR: / depends on an rcraid volume, but the RAID level cannot be read from
+       /sys/kernel/debug/rcraid/volume.  RAID 5 root is unsupported and the
+       new driver could break its boot, so the upgrade is refused until the
+       level is known.  Mount debugfs (mount -t debugfs none /sys/kernel/debug)
+       and retry.  If the vendor driver is loaded and does not expose this
+       file, keep the current driver or move root off the array first.
+EOF
+        exit 1
+    fi
+    if [ "$ROOT_LEVEL" = "RAID5" ]; then
+        cat >&2 <<'EOF'
+ERROR: / depends on an rcraid volume that is RAID 5.  RAID 5 root
+       is unsupported: the new driver keeps a RAID 5 volume read-only until
+       its parity-initialisation pass finishes, and the initramfs does not
+       wait for that pass before remounting root, so the next boot can fail.
+       Keep the current driver version, or move root off the RAID 5 array.
+EOF
+        exit 1
+    fi
 fi
 echo
 

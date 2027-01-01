@@ -8,7 +8,11 @@
  * split makes the expected result awkward; the helper uses an aligned buffer
  * so the driver sees exactly the requests this test intends.
  *
- * Usage: rcparitytest <device> <row-bytes>
+ * Usage: rcparitytest <device> <row-bytes> [first-row]
+ *
+ * `first-row` (default 0) shifts every write and check that many rows into
+ * the volume.  The parity-init scenario passes 1 so row 0 keeps the parity
+ * the initialisation pass wrote and the host can verify it on media.
  *
  *   1. write one complete row (P generated from the request) and read it back,
  *   2. overwrite 4 KiB inside the row (read-modify-write) and check the whole
@@ -24,6 +28,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,9 +51,10 @@ static void fill(unsigned char *p, size_t n, unsigned int seed)
  * process so the parent can predict the final content.  Buffered on purpose —
  * O_DIRECT would bypass the page cache that produced the field stall.
  */
-static int contend_child(const char *dev, unsigned long row, int id)
+static int contend_child(const char *dev, unsigned long row,
+			 unsigned long base, int id)
 {
-	unsigned long off = (unsigned long)(2 + id * 2) * row;
+	unsigned long off = base + (unsigned long)(2 + id * 2) * row;
 	unsigned char *b;
 	int fd, i;
 
@@ -113,20 +119,36 @@ static int check(int fd, unsigned long off, unsigned long len,
 int main(int argc, char **argv)
 {
 	const char *dev;
-	unsigned long row;
+	unsigned long row, base = 0;
 	unsigned char *buf = NULL, *want = NULL, *io = NULL;
 	int fd, rc;
 	ssize_t n;
 
-	if (argc != 3) {
-		fprintf(stderr, "usage: %s <device> <row-bytes>\n", argv[0]);
+	if (argc < 3 || argc > 4) {
+		fprintf(stderr, "usage: %s <device> <row-bytes> [first-row]\n",
+			argv[0]);
 		return 2;
 	}
 	dev = argv[1];
 	row = strtoul(argv[2], NULL, 0);
-	if (!row || (row & 4095) || row < 4 * 4096) {
-		fprintf(stderr, "row must be a multiple of 4096 and >= 16 KiB\n");
+	/* Step 4 starts 32 KiB before the row boundary; a smaller row would
+	 * move that write before base (row 0). */
+	if (!row || (row & 4095) || row < 8 * 4096) {
+		fprintf(stderr, "row must be a multiple of 4096 and >= 32 KiB\n");
 		return 2;
+	}
+	if (argc == 4) {
+		unsigned long first = strtoul(argv[3], NULL, 0);
+
+		/* base + 8 rows is the highest offset touched below; reject a
+		 * value that would wrap so the test cannot silently write row
+		 * 0 instead of the requested offset. */
+		if (row > (unsigned long)INT64_MAX / 8 ||
+		    first > (unsigned long)INT64_MAX / row - 8) {
+			fprintf(stderr, "first-row is out of range\n");
+			return 2;
+		}
+		base = first * row;
 	}
 
 	fd = open(dev, O_RDWR | O_DIRECT);
@@ -144,7 +166,7 @@ int main(int argc, char **argv)
 	/* 1. One complete row: every data chunk is present in the request, so
 	 * the driver generates P directly. */
 	fill(buf, row, 7);
-	n = pwrite(fd, buf, row, 0);
+	n = pwrite(fd, buf, row, base);
 	if (n != (ssize_t)row) {
 		if (n < 0)
 			perror("full-row pwrite");
@@ -153,46 +175,46 @@ int main(int argc, char **argv)
 		return 10;
 	}
 	memcpy(want, buf, row);
-	rc = check(fd, 0, row, want, "full-row readback");
+	rc = check(fd, base, row, want, "full-row readback");
 	if (rc)
 		return rc;
 
 	/* 2. 4 KiB in the middle of the row: read-modify-write. */
 	fill(io, 4096, 99);
-	n = pwrite(fd, io, 4096, 4096);
+	n = pwrite(fd, io, 4096, base + 4096);
 	if (n != 4096) {
 		if (n < 0)
 			perror("4 KiB RMW pwrite");
 		return 11;
 	}
 	memcpy(want + 4096, io, 4096);
-	rc = check(fd, 0, row, want, "4 KiB RMW readback");
+	rc = check(fd, base, row, want, "4 KiB RMW readback");
 	if (rc)
 		return rc;
 
 	/* 3. Last 4 KiB of the row: the chunk boundary case. */
 	fill(io, 4096, 123);
-	n = pwrite(fd, io, 4096, row - 4096);
+	n = pwrite(fd, io, 4096, base + row - 4096);
 	if (n != 4096) {
 		if (n < 0)
 			perror("boundary RMW pwrite");
 		return 12;
 	}
 	memcpy(want + row - 4096, io, 4096);
-	rc = check(fd, 0, row, want, "boundary RMW readback");
+	rc = check(fd, base, row, want, "boundary RMW readback");
 	if (rc)
 		return rc;
 
 	/* 4. 64 KiB straddling the row boundary: two rows of RMW in one
 	 * request (the driver loops per row). */
 	fill(io, 64 * 1024, 200);
-	n = pwrite(fd, io, 64 * 1024, row - 32 * 1024);
+	n = pwrite(fd, io, 64 * 1024, base + row - 32 * 1024);
 	if (n != 64 * 1024) {
 		if (n < 0)
 			perror("cross-row RMW pwrite");
 		return 13;
 	}
-	rc = check(fd, row - 32 * 1024, 64 * 1024, io,
+	rc = check(fd, base + row - 32 * 1024, 64 * 1024, io,
 		   "cross-row RMW readback");
 	if (rc)
 		return rc;
@@ -218,7 +240,7 @@ int main(int argc, char **argv)
 				return 14;
 			}
 			if (!kids[i])
-				_exit(contend_child(dev, row, i));
+				_exit(contend_child(dev, row, base, i));
 		}
 
 		/* A wedged queue must surface as a FAIL, not as a hung rig. */
@@ -240,7 +262,7 @@ int main(int argc, char **argv)
 
 		/* Both regions must hold their last round's data. */
 		for (i = 0; i < CONTEND_PROCS; i++) {
-			unsigned long off = (unsigned long)(2 + i * 2) * row;
+			unsigned long off = base + (unsigned long)(2 + i * 2) * row;
 
 			fill(buf, row, 300 + i * 100 + (CONTEND_ROUNDS - 1));
 			rc = check(fd, off, row, buf,

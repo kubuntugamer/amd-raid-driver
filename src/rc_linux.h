@@ -236,6 +236,12 @@ struct rc_nvme_io_queue {
     // Guards sq_tail + cq_head + cq_phase against submitter/ISR race.
     spinlock_t     lock;
 
+    // Serializes complete rc_nvme_io_cmd_sync() commands on this queue.
+    // The single sync_pending/sync_cid handshake cannot track two in-flight
+    // synchronous commands, so a second caller must wait for the first to
+    // return (and for a timeout to be quiesced) before arming its own.
+    struct mutex   sync_lock;
+
     // Used only by the boot-time sync helper (rc_nvme_io_cmd_sync) which
     // sleeps here until the matching CQE wakes it.  Once rc_volume_disk
     // is up the ISR routes CQEs to blk_mq_complete_request instead.
@@ -414,6 +420,10 @@ struct rc_nvme_state {
     // hooks, which the PM core serializes per device.
     struct gendisk   *pm_frozen_disk;
     unsigned int      pm_freeze_memflags;
+    // Set from .suspend entry until the matching .resume (or suspend failure
+    // rollback) finishes.  Keeps a rollback on another member from restarting
+    // parity initialisation while this adapter is still quiescing.
+    bool              pm_suspend_active;
 
     // This adapter's slot in rc_volume_members[], or -1 when not a
     // registered member.  Cached here so the per-queue ISR can attribute
@@ -877,6 +887,12 @@ struct rc_raidcore_md {
 /* Admin command timeout — generous enough for cold controllers but bounded
  * so a misbehaving device doesn't hang module init forever. */
 #define RC_NVME_ADMIN_TIMEOUT_MS	2000
+
+/* FLUSH waits for the device to move cached writes to media.  After a large
+ * write pass (parity initialisation writes hundreds of MiB) that can take
+ * far longer than an ordinary command, and a sync-command timeout quiesces
+ * the controller, so FLUSH gets its own generous bound. */
+#define RC_NVME_FLUSH_TIMEOUT_MS	30000
 
 /* NVMe Submission Queue Entry (NVMe 1.4 figure 105). Exactly 64 bytes. */
 struct rc_nvme_sqe {

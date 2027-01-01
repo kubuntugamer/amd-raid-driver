@@ -189,10 +189,24 @@ sed 's/^/  /' "$SYS/members" 2>/dev/null || true
 # ---------------------------------------------------------------- 2. read-only
 hdr "2. Read-only enforcement (writes must be refused)"
 
+# The write probe only makes sense for the default read-only load.  Read the
+# 0444 module parameters instead of racing parity-init completion: with
+# enable_writes=1 parity_writes=1 the block device turns writable when the
+# pass finishes, and a probe after that would overwrite LBA 0.
+write_optin=0
+for param in enable_writes parity_writes; do
+    val="$(cat "/sys/module/rcraid/parameters/$param" 2>/dev/null || true)"
+    if [ "$val" != 0 ]; then
+        write_optin=1
+    fi
+done
+
 ro="$(blockdev --getro "$DEV" 2>/dev/null || echo '?')"
 if [ "$ro" = 1 ]; then
     ok "block device is read-only (blockdev --getro=1)"
-    if dd if=/dev/zero of="$DEV" bs=4096 count=1 oflag=direct conv=notrunc \
+    if [ "$write_optin" -ne 0 ]; then
+        note "enable_writes/parity_writes is non-zero (or unreadable) — skipping the write probe"
+    elif dd if=/dev/zero of="$DEV" bs=4096 count=1 oflag=direct conv=notrunc \
           status=none 2>/dev/null; then
         bad "a write to $DEV SUCCEEDED — the read-only contract is broken"
     else

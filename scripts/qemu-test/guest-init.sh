@@ -46,6 +46,9 @@ fail_member=0
 degraded_boot=0
 parity_write_test=0
 parity_row_kib=0
+parity_init_test=0
+parity_init_md5=""
+parity_init_wait_s=120
 api_members=0
 prp_chunk_bytes=0
 prp_cols=0
@@ -57,6 +60,9 @@ for arg in $(cat /proc/cmdline); do
         degraded_boot=*)    degraded_boot="${arg#degraded_boot=}" ;;
         parity_write_test=*) parity_write_test="${arg#parity_write_test=}" ;;
         parity_row_kib=*)   parity_row_kib="${arg#parity_row_kib=}" ;;
+        parity_init_test=*) parity_init_test="${arg#parity_init_test=}" ;;
+        parity_init_md5=*)  parity_init_md5="${arg#parity_init_md5=}" ;;
+        parity_init_wait_s=*) parity_init_wait_s="${arg#parity_init_wait_s=}" ;;
         api_members=*)      api_members="${arg#api_members=}" ;;
         prp_chunk_bytes=*)  prp_chunk_bytes="${arg#prp_chunk_bytes=}" ;;
         prp_cols=*)         prp_cols="${arg#prp_cols=}" ;;
@@ -116,7 +122,12 @@ bind_nvme_functions() {
 # Disposable images only, which is what this rig is.
 MODARGS="enable_writes=1 allow_foreign_nvme=1 meta_write_probe=1 meta_write_probe_junk=1"
 [ "$degraded_boot" = "1" ] && MODARGS="$MODARGS allow_degraded=1"
-[ "$parity_write_test" = "1" ] && MODARGS="$MODARGS parity_writes=1"
+if [ "$parity_write_test" = "1" ] || [ "$parity_init_test" = "1" ]; then
+    MODARGS="$MODARGS parity_writes=1"
+fi
+# Hold the parity-initialisation pass at row zero until the read-only and
+# write-refusal checks below release it; no timing race.
+[ "$parity_init_test" = "1" ] && MODARGS="$MODARGS parity_init_hold=1"
 
 echo "rcraid-test: loading rcraid.ko ($MODARGS)"
 insmod /rcraid.ko $MODARGS || fail "insmod rcraid.ko"
@@ -187,12 +198,93 @@ fi
 # that reads across the whole volume are served.
 # ---------------------------------------------------------------------------
 if [ "$expected_level" = "raid5" ]; then
+    # Parity-initialisation scenario: the member images hold 0x5A user data
+    # with stale parity.  Writes must be refused until the driver's
+    # background pass has built P = XOR(data).  Then a normal write test
+    # runs, one data member is failed, and a degraded read of an untouched
+    # region must return the original 0x5A bytes.
+    if [ "$parity_init_test" = "1" ]; then
+        mark "raid5 parity initialisation checks"
+        SYSV=/sys/block/rcraid0/rcraid
+        i=0
+        while [ "$(cat $SYSV/state 2>/dev/null)" != "initialising" ]; do
+            i=$((i + 1))
+            [ "$i" -le 50 ] \
+                || fail "sysfs state never became 'initialising' (state='$(cat $SYSV/state 2>/dev/null)')"
+            sleep 0.1
+        done
+        [ "$(cat /sys/block/rcraid0/ro)" = "1" ] \
+            || fail "RAID5 volume is writable while parity initialisation is pending"
+        grep -q "^initialising " "$SYSV/parity_init" \
+            || fail "parity_init does not report progress: '$(cat $SYSV/parity_init)'"
+        if dd if=/dev/zero of=/dev/rcraid0 bs=4096 count=1 conv=fsync 2>/dev/null; then
+            fail "write succeeded while parity initialisation was pending"
+        fi
+        echo "rcraid-test: writes refused while parity initialisation runs (state=$(cat $SYSV/state), ro=1)"
+
+        echo 0 > /sys/module/rcraid/parameters/parity_init_hold \
+            || fail "could not release parity initialisation hold"
+        echo "rcraid-test: released parity initialisation hold"
+
+        echo "rcraid-test: waiting for parity initialisation to complete"
+        mark "waiting for parity init"
+        i=0
+        wait_ticks=$((parity_init_wait_s * 10))
+        while [ "$(cat /sys/block/rcraid0/ro)" != "0" ]; do
+            i=$((i + 1))
+            [ "$i" -le "$wait_ticks" ] \
+                || fail "parity initialisation did not finish within ${parity_init_wait_s}s (state=$(cat $SYSV/state) parity_init='$(cat $SYSV/parity_init)')"
+            sleep 0.1
+        done
+        [ "$(cat $SYSV/parity_init)" = "done" ] \
+            || fail "parity_init is '$(cat $SYSV/parity_init)', expected done"
+        [ "$(cat $SYSV/state)" = "optimal" ] \
+            || fail "sysfs state is '$(cat $SYSV/state)' after parity init, expected optimal"
+        dmesg | grep -q "rc_volume_parity_init: complete" \
+            || fail "no 'parity init complete' line in dmesg"
+        echo "rcraid-test: parity initialisation complete, writes enabled"
+
+        [ "$parity_row_kib" -gt 0 ] || fail "no parity_row_kib= on kernel cmdline"
+        # Start at row 1 so row 0 keeps the parity the initialisation pass
+        # wrote; the host verifies row 0 on media after the VM exits.
+        /rcparitytest /dev/rcraid0 $((parity_row_kib * 1024)) 1 \
+            || fail "RAID5 write test after parity initialisation"
+        echo "rcraid-test: full-row + RMW writes ok after parity init"
+
+        # Fail data member 0; 16 MiB is beyond what rcparitytest wrote, so
+        # the region still holds the pre-boot seed pattern.  A degraded read
+        # must reconstruct it from the freshly initialised parity.
+        echo 0 > "$SYSV/fail_member" || fail "fail_member 0"
+        sleep 1
+        [ "$(cat $SYSV/state)" = "degraded" ] \
+            || fail "sysfs state is '$(cat $SYSV/state)' after failing a member, expected degraded"
+        echo 3 > /proc/sys/vm/drop_caches
+        got=$(dd if=/dev/rcraid0 bs=1M skip=16 count=4 2>/dev/null \
+            | md5sum | cut -d' ' -f1)
+        [ "$got" = "$parity_init_md5" ] \
+            || fail "degraded read after parity init mismatch (got $got, want $parity_init_md5)"
+        echo "rcraid-test: degraded read reconstructs pre-existing data from initialised parity"
+        dmesg -n 1 2>/dev/null
+        echo "RCRAID-TEST-PASS"
+        poweroff -f
+        exit 0
+    fi
+
     # Opt-in RAID 5 write path.  A complete row generates P from the request
     # itself; a shorter write must be read-modify-written (the driver reads
     # the row, overlays the request, regenerates P).  Both must round-trip,
     # including bytes outside the written range.
     if [ "$parity_write_test" = "1" ]; then
         mark "raid5 full-row write checks"
+        # Parity initialisation runs before writes are accepted; wait for
+        # it to finish (fast without parity_init_delay_ms).
+        i=0
+        while [ "$(cat /sys/block/rcraid0/ro)" != "0" ]; do
+            i=$((i + 1))
+            [ "$i" -le 2400 ] \
+                || fail "RAID5 parity initialisation did not finish (state=$(cat /sys/block/rcraid0/rcraid/state))"
+            sleep 0.1
+        done
         [ "$(cat /sys/block/rcraid0/ro)" = "0" ] \
             || fail "RAID5 volume is read-only with parity_writes=1"
         [ "$parity_row_kib" -gt 0 ] \

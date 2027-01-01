@@ -69,10 +69,11 @@ chunk-boundary and cross-row writes and hardware-validated on 2026-11-13 on a
 4-member driver-stamped array, with the parity chunk XOR-checked on media.
 Degraded reads and manual parity rebuild (`AMD_IOCTL_START_RESYNC`) were
 hardware-validated on 2026-11-13 on a 4-member driver-stamped array; there
-is no write-hole journal and no parity initialisation, and member state is
-in-memory only. A controller reset that recovers a failed member can queue a
-rebuild without `START_RESYNC`, but that reset-triggered path is unvalidated.
-A firmware-created 3-disk RAID 5 was parsed,
+is no write-hole journal, and member state is in-memory only. A controller
+reset that recovers a failed member can queue a rebuild without
+`START_RESYNC`, but that reset-triggered path is unvalidated. Parity
+initialisation at assembly landed 2026-12-29 (QEMU-verified, no hardware run
+yet). A firmware-created 3-disk RAID 5 was parsed,
 assembled and read on 2026-11-08 — `0x1BF5`, volume `optimal`, reads served,
 forced read-only — but that array no longer exists, so it cannot be re-read;
 the QEMU rig re-verified parity assembly on 2026-11-13 with a 4-member
@@ -93,6 +94,38 @@ RE ground truth is in [`REVERSE_ENGINEERING.md`](REVERSE_ENGINEERING.md).
 The sections below are the dated implementation log — how each piece was built,
 kept for forensics. Where an early "Not started" / "Next steps" note has since
 been implemented, it's marked.
+
+## 2026-12-29 — RAID 5 parity initialisation at assembly (QEMU-verified)
+
+- **Parity is now written before RAID 5 accepts writes.** With
+  `enable_writes=1 parity_writes=1`, `rc_volume_create_disk()` starts a
+  `rcraid-parity-init` kthread that walks every user-data row and writes
+  `P = XOR(data chunks)` to the dedicated parity member (`N-1`), then flushes
+  it. Data chunks are only read; firmware metadata is never touched.
+- **Writes are refused until it completes.** The disk stays read-only while
+  the pass runs, and `queue_rq` also rejects RAID 5 writes with a logged
+  error while the state is `initialising` or `init-failed`.
+- **State and progress.** `/sys/block/rcraid0/rcraid/state` reports
+  `initialising` / `init-failed`; new `/sys/block/rcraid0/rcraid/parity_init`
+  reports `initialising <done>/<total> <pct>%`, `done`, `failed <err>` or
+  `none`; debugfs `rcraid/volume` gains a `parity_init:` line. A failed pass
+  (member loss, I/O error, flush error) leaves the volume read-only and logs
+  the reason. `parity_init_delay_ms` throttles the pass.
+- **In-memory only.** Each assembly re-runs the pass, so a large array waits
+  for a full data read + parity write before its first write. No persistence
+  flag is written to the members.
+- **`install-livecd.sh`** refuses RAID 5 root installation: the installed
+  initramfs does not wait for `parity_init=done` before mounting or remounting
+  root. Other levels continue to the installer as before.
+- **QEMU rig.** New `--parity-init` scenario (`raid5-parity-init` in CI):
+  members pre-filled with `0x5A` user data and stale parity; the guest checks
+  `state=initialising`, `ro=1` and that a write fails, waits for
+  `parity_init=done` and `ro=0`, runs `rcparitytest`, fails member 0 and checks
+  a degraded read of the untouched bytes (md5). Host also checks the parity
+  member's media pattern. Passed 2026-12-29; the existing
+  `raid5-parity-write` scenario still passes with init in front.
+- **Not yet hardware-validated** and the write hole remains open (issue #37);
+  parity-init issue #36 is implemented here, hardware run still owed.
 
 ## 2026-12-08 — Second upstream review: eight correctness fixes
 

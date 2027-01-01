@@ -19,13 +19,16 @@ Your motherboard's AMD RAIDXpert2 NVMe storage arrays become a native, standard 
 > [`docs/VALIDATION_RAID10.md`](docs/VALIDATION_RAID10.md) is signed off.
 > **RAID 5/6** assemble **read-only** by default: the driver identifies them
 > and reads them. RAID 5 has an opt-in write path
-> (`enable_writes=1 parity_writes=1`): full rows generate P directly, partial
-> rows read-modify-write the row under one volume-wide write lock. That path
-> was **hardware-validated 2026-11-13** on a 4-member array stamped by this
-> driver — full-row and partial-row writes, with the parity chunk XOR-checked
-> on media. Still unvalidated: power-loss/write-hole behaviour, parity rebuild,
-> a firmware-created parity array, and reading an array the vendor wrote.
-> RAID 6 has no write path at all.
+> (`enable_writes=1 parity_writes=1`): at assembly the driver builds parity
+> over the existing data (`P = XOR(data)`) and keeps the volume read-only
+> until that pass completes; then full rows generate P directly and partial
+> rows read-modify-write the row under one volume-wide write lock. The write
+> path was **hardware-validated 2026-11-13** on a 4-member array stamped by
+> this driver (parity checked on media); degraded reads and manual rebuild
+> were hardware-validated the same day. The parity-initialisation pass is
+> **QEMU-verified only (2026-12-29)**. Still unvalidated: power-loss/write-hole
+> behaviour, a firmware-created parity array, and reading an array the vendor
+> wrote. RAID 6 has no write path at all.
 > Not deployable yet.
 > The mirror completion and array rebuild paths run on a
 > **modern non-blocking asynchronous thread runner** (`kamd_async_worker` parks
@@ -54,7 +57,7 @@ Your motherboard's AMD RAIDXpert2 NVMe storage arrays become a native, standard 
 *   **RAID 10 geometry fix (2026-10-02):** the `rc_amd_map_nested_raid10` translation plane now correctly splits addresses across flash geometries with no single-stripe bottlenecks. Per-column physical LBA calculation uses `div_u64` for 64-bit safety; column assignment via modulo arithmetic is branch-predictor friendly. Legacy block boundaries restricting enterprise flash throughput have been removed.
 *   **Real-firmware corroboration (2026-10-07):** the metadata format and the RAID 10 geometry model were validated against four raw member dumps from a firmware-created X399 array (George "PlaidPiper" Crossley, [`PlaidPiper/x399-raidcore-fixtures`](https://github.com/PlaidPiper/x399-raidcore-fixtures), reported in [joeytroy#57](https://github.com/joeytroy/amd-raid-driver/issues/57) and cross-linked from [issue #1](https://github.com/kubuntugamer/amd-raid-driver/issues/1)). All four dumps parse clean through this driver's validation chain, and a byte-level cross-dump of the members confirms the mirror-pair convention is **adjacent** (pairs `{0,1}` / `{2,3}`) — the last unverified RAID 10 assumption. Details in [`docs/REVERSE_ENGINEERING.md`](docs/REVERSE_ENGINEERING.md).
 *   **Fault isolation hardened:** all transient device fault-isolation loops now cleanly catch and handle `BLK_STS_RESOURCE` boundaries, guaranteeing total array resilience against unexpected hardware dropouts. The async completion engine returns `BLK_STS_RESOURCE` on allocation failure or unload race, never `BLK_STS_IOERR`, so the block layer retries instead of reporting false I/O errors to the filesystem.
-*   **RAID 5/6: recognised and readable; RAID 5 writes opt-in (2026-11-08, writes 2026-11-13).** The level is taken from the LD `DeviceType` alone (`0x1BF5` RAID5, `0x1BFA` RAID6) — `FirstCount × SecondCount` cannot express a parity layout, so a count-encoded `0x1BF6` record is never mistaken for one, and a RAID 6 record can no longer be assembled as RAID 10. The parity encoding is now **confirmed against a BIOS-created 3-disk RAID 5** (capacity `2 ×` per-member user size, `DeviceType 0x1BF5`); an earlier revision had the two values swapped from the dispatch-table inference. A parity volume assembles, reports the right capacity (`(N-1)` / `(N-2)` × per-member user size) and serves reads through the shared map in `src/patch_parity_math.c`; writes and discards are refused by default, and RAID 5 writes are opt-in and were hardware-validated 2026-11-13. The parity **placement** is settled from the vendor core — **dedicated parity on member `N-1`, no rotation** (issue #6) — and the RAID 6 **Q encoding** is settled too: **EVENODD/RDP diagonal parity with prime 17 and no GF arithmetic at all** (issue #3) — and the generator now implements exactly that (`src/raid6_evenodd.h`, issue #10), with the Galois code gone; it still has no caller while the volume stays read-only. The layout itself rests on AMD's code rather than on inference from one array, so what remains is *corroboration* from a vendor-written array — not an open question about the map — plus parity rebuild, write-hole handling, firmware acceptance of a driver-stamped array, and reading a vendor-written one.
+*   **RAID 5/6: recognised and readable; RAID 5 writes opt-in (2026-11-08, writes 2026-11-13).** The level is taken from the LD `DeviceType` alone (`0x1BF5` RAID5, `0x1BFA` RAID6) — `FirstCount × SecondCount` cannot express a parity layout, so a count-encoded `0x1BF6` record is never mistaken for one, and a RAID 6 record can no longer be assembled as RAID 10. The parity encoding is now **confirmed against a BIOS-created 3-disk RAID 5** (capacity `2 ×` per-member user size, `DeviceType 0x1BF5`); an earlier revision had the two values swapped from the dispatch-table inference. A parity volume assembles, reports the right capacity (`(N-1)` / `(N-2)` × per-member user size) and serves reads through the shared map in `src/patch_parity_math.c`; writes and discards are refused by default, and RAID 5 writes are opt-in and were hardware-validated 2026-11-13. The parity **placement** is settled from the vendor core — **dedicated parity on member `N-1`, no rotation** (issue #6) — and the RAID 6 **Q encoding** is settled too: **EVENODD/RDP diagonal parity with prime 17 and no GF arithmetic at all** (issue #3) — and the generator now implements exactly that (`src/raid6_evenodd.h`, issue #10), with the Galois code gone; it still has no caller while the volume stays read-only. The layout itself rests on AMD's code rather than on inference from one array, so what remains is *corroboration* from a vendor-written array — not an open question about the map — plus write-hole handling, firmware acceptance of a driver-stamped array, and reading a vendor-written one (parity initialisation at assembly landed 2026-12-29, QEMU-verified).
 *   **Enterprise roadmap (this driver, not experimental):**
     *   **OCE (Online Capacity Expansion)** — add drives to RAID 5/6 arrays online, restripe parity, grow filesystems without downtime.
     *   **ORLM (Online RAID Level Migration)** — migrate RAID 0↔5↔6↔10 online, zero host CPU, instant metadata commit.
@@ -88,24 +91,26 @@ The baseline release is deliberately narrow. RAID 0 and RAID 1 are the
 production-supported, hardware-validated rows; RAID 10 is feature-complete and
 next in line for its array-box run; RAID 5/6 assemble and read, and refuse
 every write by default. RAID 5 writes (full rows and read-modify-write of
-partial rows) exist under `enable_writes=1 parity_writes=1` and were
-hardware-validated 2026-11-13 on a 4-member array stamped by this driver;
-discards and all RAID 6 writes remain refused. Power-cut behaviour, parity
-rebuild and a firmware-created parity array are still unvalidated.
+partial rows) exist under `enable_writes=1 parity_writes=1`: assembly builds
+parity over the existing data and refuses writes until that pass completes
+(QEMU-verified 2026-12-29). The write path, degraded reads and manual rebuild
+were hardware-validated 2026-11-13 on a 4-member array stamped by this driver;
+discards and all RAID 6 writes remain refused. Power-cut behaviour and a
+firmware-created parity array are still unvalidated.
 
 | Format | State | Notes |
 | --- | --- | --- |
 | **RAID 0 (Stripe)** | ✅ **Baseline — stable** | Full horizontal data chunk striping. |
 | **RAID 1 (Mirror)** | ✅ **Baseline — stable** | Duplicated writes across pairs; round-robin load-balanced reads; degraded failover + non-blocking resync. |
 | **RAID 10 (Nested)** | 🟡 **Feature-complete — validation pending** | Striped row segments over 2-way mirrored pairs (≥ 4 drives). Writes/discards mirror to both copies, reads round-robin, per-pair degraded failover. Pair-aware member rebuild/resync and boot-time degraded assembly landed; a lost pair refuses assembly. Mirror-pair convention (adjacent `{2c, 2c+1}`) confirmed against real X399 firmware dumps (2026-10-07), but the NVMe `1022:B000` data path has run **only with metadata this driver wrote** (2×2, 8 TB, 2026-11-13); a firmware-created array has not been assembled yet, and the [runbook's](docs/VALIDATION_RAID10.md) results table is still empty. |
-| RAID 5 (Parity) | 🟡 **Writes opt-in; degraded/rebuild validated 2026-11-13** | Single-parity, dense per-row packing. Level comes from the LD `DeviceType` only (`0x1BF5`, confirmed on a BIOS-created 3-disk array 2026-11-08). Volume assembles at `(N-1)` × per-member capacity and serves reads; writes/discards are refused by default. Without the opt-in the queue is capped at one stripe per request, because the parity-chunk address is the *same* row slot as the data chunk it protects; with it, full rows are fanned out and partial rows are read-modify-written, serialized by one write lock. **Level/geometry hardware-confirmed.** Parity placement is settled from the vendor blob — **dedicated parity on member `N-1`, no rotation** — and the map (`rc_amd_map_distributed_raid5`) now implements it; the earlier row-rotating map disagreed on two rows in three and was replaced 2026-11-08 ([VALIDATION_RAID5.md](docs/VALIDATION_RAID5.md), issue #6). **Layout settled against the vendor implementation**; not yet corroborated by reading a vendor-written array, and member order comes from the LD element array. The volume is read-only by default; the opt-in `parity_writes=1` path was hardware-validated 2026-11-13 on a driver-stamped 4-member array (full rows and read-modify-write, parity checked on media), discards are refused, degraded reads reconstruct a failed member from parity, and `START_RESYNC` rebuilds it from the survivors (both hardware-validated 2026-11-13); there is still no write-hole journal or automatic rebuild. Array creation and deletion are **UEFI RAIDXpert2 only**: the driver's lab metadata writer is not an array-lifecycle tool, initialises neither data nor parity, and must never be pointed at firmware-managed members (issue #16). |
+| RAID 5 (Parity) | 🟡 **Writes opt-in; degraded/rebuild validated 2026-11-13; parity init QEMU-verified** | Single-parity, dense per-row packing. Level comes from the LD `DeviceType` only (`0x1BF5`, confirmed on a BIOS-created 3-disk array 2026-11-08). Volume assembles at `(N-1)` × per-member capacity and serves reads; writes/discards are refused by default. Without the opt-in the queue is capped at one stripe per request, because the parity-chunk address is the *same* row slot as the data chunk it protects; with it, full rows are fanned out and partial rows are read-modify-written, serialized by one write lock. **Level/geometry hardware-confirmed.** Parity placement is settled from the vendor blob — **dedicated parity on member `N-1`, no rotation** — and the map (`rc_amd_map_distributed_raid5`) now implements it; the earlier row-rotating map disagreed on two rows in three and was replaced 2026-11-08 ([VALIDATION_RAID5.md](docs/VALIDATION_RAID5.md), issue #6). **Layout settled against the vendor implementation**; not yet corroborated by reading a vendor-written array, and member order comes from the LD element array. The volume is read-only by default; the opt-in `parity_writes=1` path was hardware-validated 2026-11-13 on a driver-stamped 4-member array (full rows and read-modify-write, parity checked on media), discards are refused, degraded reads reconstruct a failed member from parity, and `START_RESYNC` rebuilds it from the survivors (both hardware-validated 2026-11-13); with parity writes enabled, assembly builds parity over the existing data (`P = XOR(data)`) and refuses writes until that pass completes (QEMU-verified 2026-12-29, no hardware run yet). There is still no write-hole journal or automatic rebuild. Array creation and deletion are **UEFI RAIDXpert2 only**: the driver's lab metadata writer is not an array-lifecycle tool, initialises neither data nor parity, and must never be pointed at firmware-managed members (issue #16). |
 | RAID 6 (Dual Parity) | 🟡 **Read-only — assembly + reads wired** | P + Q dual parity (`0x1BFA`); data on `0..N-3` with P/Q dedicated to `N-2`/`N-1`, matching the vendor blob (the P/Q order within those two is assumed). Same read-only contract as RAID 5, capacity `(N-2)` × per-member. The vendor's Q is **EVENODD/RDP diagonal parity (prime 17, XOR plus an integer modulus, no Galois field)**, settled from `rc_raid6_evenodd.cpp` (issue #3) — and the generator in this tree implements that construction (`src/raid6_evenodd.h`, issue #10), with no Galois code at all. It still has no callers. No reconstruct/verify path exists, so nothing reads parity yet; a healthy array is read from its data members alone. |
 
 ---
 
 ## 🚀 Key Production Features
 
-*   **Arrays come from firmware; the driver assembles them.** Every level this driver supports — RAID 0, 1, 10, 5 and 6 — is created in the **UEFI RAIDXpert2 utility** before Linux is installed. The installer reads the RAIDCore metadata at LBA `0x5000`, takes exactly the stamped disks as members, writes nothing to them, and takes the level and geometry from those records. A machine with no firmware array stops with a message saying so: there is **no interactive disk/level menu and no install-time array creation**, because the only userspace writer in this tree (`scripts/qemu-test/mkmeta.py`, RAID 0/1 only) stamps metadata over blank disks for the QEMU rig, where firmware records cannot be produced.
+*   **Arrays come from firmware; the driver assembles them.** Every level this driver supports — RAID 0, 1, 10, 5 and 6 — is created in the **UEFI RAIDXpert2 utility** before Linux is installed. Discovery reads the RAIDCore metadata at LBA `0x5000`, takes exactly the stamped disks as members, writes nothing to them, and takes the level and geometry from those records. Loading RAID 5 with `enable_writes=1 parity_writes=1` runs a parity-initialisation pass that rewrites the parity member and leaves data chunks and firmware metadata unchanged; `parity_writes=1` alone does not start it because writes are off by default. A machine with no firmware array stops with a message saying so: there is **no interactive disk/level menu and no install-time array creation**, because the only userspace writer in this tree (`scripts/qemu-test/mkmeta.py`, RAID 0/1 only) stamps metadata over blank disks for the QEMU rig, where firmware records cannot be produced.
 *   **Advanced Rootfs Probing:** Phase 2 avoids fragile, hardcoded partition name assumptions. It uses a read-only sandboxed mount-and-probe matrix to peak inside array partitions, locate the genuine system `/etc/os-release`, and seamlessly execute chroot boot configurations on any distribution setup.
 *   **Non-Blocking Asynchronous Completion Engine:** Parent-bio completion is parked on the `kamd_async_worker` kthread queue, so hardware completion contexts return immediately and never stall the block-layer queue; a separate `kamd_resync` thread owns long-running rebuilds. Over-reports from faulty member paths are absorbed by a bounded tombstone pool instead of being fatal.
 *   **Persistent Boot Locks:** Automated **DKMS (Dynamic Kernel Module Support)** registration ensures the module automatically re-compiles against any incoming system kernel updates, paired with initramfs hooks and fallback `efibootmgr` NVRAM UEFI string injection.
@@ -165,6 +170,17 @@ refuses the unsigned module, and the key it would need cannot be enrolled
 without rebooting that session. Signing and enrolling the key is what lets you
 switch Secure Boot back **on** afterwards (Step 4).
 
+> **⚠️ RAID 5 root installation is unsupported.** `install-livecd.sh` refuses
+> a RAID 5 root volume before it starts the graphical installer. RAID 5 with
+> `parity_writes=1` assembles read-only until the background
+> parity-initialisation pass finishes, and the installed initramfs/systemd
+> do not wait for that pass before mounting or remounting root. Use RAID 0,
+> RAID 1 or RAID 10 for the root volume. **Existing RAID 5 root installs:**
+> `install-dkms.sh` refuses the upgrade when `/` depends on a RAID 5 volume;
+> the new driver holds the volume read-only until the pass finishes, so root
+> cannot be remounted. Keep the current driver version, or move root off the
+> RAID 5 array before upgrading.
+
 ### Step 1 — Create the array in firmware, then expose `/dev/rcraid0`
 
 **The array must already exist before this driver sees anything.** Reboot into
@@ -193,16 +209,21 @@ inventing one.
    ![The entry script running in the live session's Konsole](docs/screenshots/install-01-run-script.png)
 
 3. It looks for the array **RAIDXpert2 created**: RAIDCore metadata at LBA
-   `0x5000`. Exactly the disks carrying it become the members and nothing is
-   written to them — level and geometry come from the firmware's own records,
-   RAID 10/5/6 included. No disk carries it? The script stops and tells you to
-   create the array in the UEFI utility first; nothing has been written.
+   `0x5000`. Exactly the disks carrying it become the members. Discovery
+   writes nothing to them — level and geometry come from the firmware's own
+   records, RAID 10/5/6 included. Loading RAID 5 with
+   `enable_writes=1 parity_writes=1` starts a parity-initialisation pass that
+   rewrites the parity member only; `parity_writes=1` alone does not start it; data
+   chunks and firmware metadata are unchanged. No disk carries it? The script
+   stops and tells you to create the array in the UEFI utility first; nothing
+   has been written.
 4. It then unbinds the members from `nvme`, binds `rcbottom`, forces a probe on
    each PCIe port, and stands up **`/dev/rcraid0`**, and reports the volume and
    whether it is **writable for the level it read**: RAID 0/1 install fine;
    **RAID 5/6 come up read-only by default** (RAID 5 writes need the explicit
-   parity-write opt-in) and the script stops there rather than handing a
-   read-only disk to an installer.
+   parity-write opt-in). RAID 5 root installation is refused: the script stops
+   before the installer because the boot path does not wait for the parity
+   pass. It also stops rather than handing a read-only disk to an installer.
 5. It ends with a prompt and then waits:
    ```
    ➡️  Target /dev/rcraid0 under manual partitioning, map root, and let files copy.
@@ -257,8 +278,7 @@ through to **Partitions**:
    system (`==> [3/3] Mapping Mount Bridges and Diving Inside the Target OS...`).
 2. Inside the target it installs DKMS and the kernel headers, builds and
    installs `rcraid.ko` for **every** installed kernel, bakes the initramfs
-   hook in, persists the driver options (including any parity-write opt-in),
-   and rebuilds the initramfs.
+   hook in, persists the driver options, and rebuilds the initramfs.
 3. It then writes the **firmware boot entry** for the array's own ESP and
    verifies it, printing:
    ```

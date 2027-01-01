@@ -255,9 +255,8 @@ if [ -z "$SUBSYSTEM_VENDOR" ]; then
 fi
 
 echo "📥 Step 3: Injecting compiled out-of-tree module (rcraid.ko) with active developer override flags..."
-# A firmware-created array needs no create opt-in.  RAID 5 is the level that
-# also needs parity_writes=1 before the volume accepts writes; the re-load below
-# adds it when a firmware array assembles read-only.
+# A firmware-created array needs no create opt-in.  RAID 5 root installation is
+# refused below because the boot path cannot wait for parity initialisation.
 LOAD_PARAMS=(enable_writes=1 "safe_subsys_vendor=$SUBSYSTEM_VENDOR")
 echo "    • Parameters: ${LOAD_PARAMS[*]}"
 insmod "$SRC_DIR/rcraid.ko" "${LOAD_PARAMS[@]}"
@@ -317,27 +316,24 @@ read_volume_state() {
 }
 read_volume_state
 
-# A RAID 5 array always assembles with parity writes off — the flag is never in
-# LOAD_PARAMS, because a firmware array is not created here.  An install needs
-# the volume writable, so re-load once with the opt-in instead of sending the
-# operator back to the firmware.  Loading with it writes nothing; the flag only
-# permits writes *through* the volume afterwards.
-if [ "$RO_STATE" != "0" ] && [ "$VOL_LEVEL" = "RAID5" ]; then
-    echo "🔁 RAID 5 assembled read-only (parity writes default off) — re-loading rcraid with parity_writes=1..."
-    if ! unload_rcraid; then
-        echo "❌ rcraid would not unload, so the volume cannot be re-loaded with parity" >&2
-        echo "   writes enabled. Reboot the live session and re-run this script." >&2
-        exit 1
-    fi
-    insmod "$SRC_DIR/rcraid.ko" "${LOAD_PARAMS[@]}" parity_writes=1
-    for bdf in $MEMBER_BDFS; do
-        echo "$bdf" > /sys/bus/pci/drivers_probe 2>/dev/null || true
-    done
-    if ! wait_for_volume; then
-        echo "❌ The array did not re-assemble after enabling parity writes." >&2
-        exit 1
-    fi
-    read_volume_state
+# RAID 5 root installation is unsupported.  With parity_writes=1 the driver
+# keeps the volume read-only until a background pass finishes rewriting the
+# parity member, and the installed initramfs does not wait for that pass
+# before mounting or remounting root.  Stop before the graphical installer so
+# the operator cannot lose a bootable system to that race.
+if [ "$VOL_LEVEL" = "RAID5" ]; then
+    cat >&2 <<'EOF'
+ERROR: installing Linux root onto a RAID 5 volume is not supported.
+
+The driver builds RAID 5 parity in the background and keeps the volume
+read-only until that pass finishes.  The installed initramfs does not wait
+for the pass before mounting or remounting root, so a RAID 5 root volume can
+fail to boot.  Discovery wrote nothing to the array.
+
+Use RAID 0, RAID 1 or RAID 10 for the root volume, or install Linux on a
+non-RAID drive and use the RAID 5 array as a data volume.
+EOF
+    exit 1
 fi
 
 if [ "$RO_STATE" = "0" ]; then
@@ -345,17 +341,8 @@ if [ "$RO_STATE" = "0" ]; then
 else
     echo "❌ Volume is READ-ONLY (level ${VOL_LEVEL}, ro=${RO_STATE}) — an OS install"
     echo "   cannot proceed on it."
-    case "$VOL_LEVEL" in
-        RAID5)
-            echo "   RAID 5 writes need parity_writes=1, which this script passes, and the"
-            echo "   driver still refuses. The veto it logged is above:"
-            dmesg 2>/dev/null | grep -i "READ-ONLY\|UNTRUSTED\|parity" | tail -3 | sed 's/^/     /'
-            ;;
-        *)
-            echo "   The driver refused writes for this level/geometry; dmesg says why:"
-            dmesg 2>/dev/null | grep -i "READ-ONLY\|UNTRUSTED" | tail -3 | sed 's/^/     /'
-            ;;
-    esac
+    echo "   The driver refused writes for this level/geometry; dmesg says why:"
+    dmesg 2>/dev/null | grep -i "READ-ONLY\|UNTRUSTED" | tail -3 | sed 's/^/     /'
     exit 1
 fi
 echo "======================================================================"
@@ -496,7 +483,6 @@ set -euo pipefail
 
 VER="$1"
 SUBSYS="$2"
-VOL_LEVEL_ARG="${3:-}"
 . /tmp/pkg/lib/secure-boot.sh
 
 export DEBIAN_FRONTEND=noninteractive
@@ -598,17 +584,6 @@ install -m 0644 /tmp/pkg/packaging/udev/61-rcraid-storage.rules \
     /etc/udev/rules.d/61-rcraid-storage.rules
 sed "s/@SUBSYSTEM_VENDOR@/$SUBSYS/g" \
     /tmp/pkg/packaging/modprobe.d/rcraid.conf.in > /etc/modprobe.d/rcraid.conf
-# A RAID 5/6 volume is forced read-only unless parity_writes=1 is set at load
-# time (rc_volume_create_disk: enable_writes alone is not enough), and root
-# cannot mount read-write on a read-only volume — the install would not boot.
-# Persist the opt-in with the other options, before the initramfs is rebuilt,
-# so the copy that modprobe reads from the initrd carries it too.
-case "$VOL_LEVEL_ARG" in
-    RAID5|RAID6)
-        sed -i 's/^\(options[[:space:]]\+rcraid[[:space:]]\+\)/\1parity_writes=1 /' \
-            /etc/modprobe.d/rcraid.conf
-        ;;
-esac
 install -m 0755 /tmp/pkg/packaging/initramfs-tools/hooks/rcraid \
     /etc/initramfs-tools/hooks/rcraid
 # Hold kernel packages out of unattended-upgrades: a kernel update that

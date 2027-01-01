@@ -5,8 +5,9 @@ RAIDCore metadata** — an array that can be created, corrupted, and
 destroyed freely, unlike the dev box's RAID0 (which is the rootfs).
 This is the development rig for RAID1 / failure-handling / rebuild work,
 and it is the CI `qemu-rig` gate: it runs on every push to `main` and
-every PR as five scenarios — `raid0`, `raid1`, `raid1-degraded`,
-`raid1-degraded-boot` and `raid5-parity-write` — each followed by the guest
+every PR as eight scenarios — `raid0`, `raid1`, `raid1-degraded`,
+`raid1-degraded-boot`, `raid5-parity-write`, `raid5-parity-init`,
+`raid0-prp-split` and `raid10-prp-split` — each followed by the guest
 battery.
 
 ```sh
@@ -24,10 +25,18 @@ sudo install -m 644 /boot/vmlinuz-$(uname -r) ~/vmlinuz
 # concurrent buffered writers (the contention shape behind issue #17):
 ./scripts/qemu-test/run-qemu-raid-test.sh --kernel ~/vmlinuz \
     --level raid5 --members 4 --parity-writes
+
+# RAID 5 parity initialisation: members pre-filled with stale user data,
+# writes refused until P = XOR(data) is built, then fail a data member and
+# check a degraded read of the original bytes:
+./scripts/qemu-test/run-qemu-raid-test.sh --kernel ~/vmlinuz \
+    --level raid5 --members 4 --size-mib 640 --parity-init
 ```
 
-Exit 0 iff the guest prints `RCRAID-TEST-PASS`. On failure the workdir
-(console log, images, initramfs) is kept and its path printed.
+Exit 0 only when the guest prints `RCRAID-TEST-PASS` and every applicable
+host-side check passes (for example, the on-disk parity check enabled by
+`--parity-init`). On failure the workdir (console log, images, initramfs) is
+kept and its path printed.
 
 ## How it works
 
