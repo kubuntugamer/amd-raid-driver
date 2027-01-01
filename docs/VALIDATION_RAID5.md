@@ -195,7 +195,7 @@ check does not prove a write was refused. Paste the whole output for sign-off.
 
 | What | How | Meaning |
 |---|---|---|
-| State | `cat /sys/block/rcraid0/rcraid/state` | RAID5 is `initialising`, `optimal`, `degraded` or `resyncing`; one failed member leaves the volume degraded: surviving data members are directly readable, missing-member reconstruction and rebuild require valid parity, and writes are refused |
+| State | `cat /sys/block/rcraid0/rcraid/state` | RAID5 is `initialising`, `optimal`, `degraded` or `resyncing`; one failed member leaves the volume degraded: surviving data members are directly readable, missing-member reconstruction and rebuild are refused while `parity_init` is `running` or `failed` (otherwise they rely on parity being valid), and writes are refused |
 | Members | `cat /sys/block/rcraid0/rcraid/members` | one line per LD position |
 | Detail | `/sys/kernel/debug/rcraid/volume` | level, member count, per-member state |
 | Read-only | `blockdev --getro /dev/rcraid0` | `1` without the write opt-in, during parity initialisation, or after initialisation failure; `0` only after successful initialisation when the other write conditions pass |
@@ -206,9 +206,11 @@ read-only; `enable_writes=1` alone is not enough.
 
 **`fail_member` is supported on RAID 5 for one member.** The volume reports
 `degraded` and refuses writes; surviving data members remain directly
-readable, but reads of the missing member reconstruct from parity only when
-parity is valid. While initialisation is running or has failed, missing-member
-reads return `EIO` and rebuild is refused. A second failed member is fatal.
+readable. Reads of the missing member reconstruct from parity; the driver
+refuses that reconstruction while `parity_init` is `running` or `failed`, but
+it cannot check the parity contents when `parity_init` is `none` (see below).
+While initialisation is running or has failed, missing-member reads return
+`EIO` and rebuild is refused. A second failed member is fatal.
 Trigger a rebuild with `AMD_IOCTL_START_RESYNC` once the member is usable again
 and parity is valid. Rebuild is refused while initialisation is `running` or
 `failed`.
@@ -217,7 +219,11 @@ and parity is valid. Rebuild is refused while initialisation is `running` or
 by itself prove parity is valid: it is the state of a firmware-created array
 whose parity is independently known to be good, but also of a driver-created
 array (`parity_create=1`) whose parity has never been built, and of a
-reassembly after an interrupted pass. Rebuild after `done` is safe when
+reassembly after an interrupted pass. The same applies to degraded reads: a
+read that needs the failed data member reconstructs from parity, so when
+`parity_init` is `none` do not rely on that reconstructed data unless parity
+is independently known to be valid. Reads from surviving data members do not
+use parity and remain safe. Rebuild after `done` is safe when
 parity and the surviving members hold current data; the failed member may be
 stale — rebuild reconstructs it. Rebuild after `none` is safe only for a
 firmware-created array whose parity is known to be valid. On a driver-created
