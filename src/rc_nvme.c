@@ -2135,6 +2135,8 @@ static int rc_nvme_io_cmd_sync_timeout(struct rc_adapter *adapter,
 	}
 
 	if (!done) {
+		bool interrupted = READ_ONCE(nvme->dead);
+
 		/* Disarm so a late CQE doesn't satisfy the NEXT sync command
 		 * with this one's stale status. */
 		spin_lock_irqsave(&q->lock, flags);
@@ -2148,15 +2150,24 @@ static int rc_nvme_io_cmd_sync_timeout(struct rc_adapter *adapter,
 		 * of automatically re-admitting it and restarting the operation.
 		 * The blk-mq timeout path still performs normal recovery, and a
 		 * caller with an outstanding media obligation (metadata restore)
-		 * recovers synchronously before continuing.  Latch auto-reset off
-		 * so a concurrent degrade/reset path cannot readmit this member
-		 * either; only a manual (or explicit internal) reset clears it. */
+		 * recovers synchronously before continuing.
+		 *
+		 * If another recovery path already marked the controller dead
+		 * (and disabled it) while this command was in flight, the lack of
+		 * a CQE is caused by that shutdown, not an independent command
+		 * timeout: do not latch auto-reset off, or the reset already
+		 * scheduled by that path could not recover the controller.  Latch
+		 * auto-reset off only for an independent timeout so a concurrent
+		 * degrade/reset path cannot readmit this member either; only a
+		 * manual (or explicit internal) reset clears it. */
+		if (!interrupted)
+			WRITE_ONCE(nvme->auto_reset_disabled, true);
 		WRITE_ONCE(nvme->dead, true);
-		WRITE_ONCE(nvme->auto_reset_disabled, true);
 		rc_nvme_disable_dead_controller(adapter);
 		rc_printk(RC_ERROR,
-			  "rc_nvme_io_cmd_sync: timeout waiting for CQE (opc=0x%02x) — controller quiesced\n",
-			  cmd->opc);
+			  "rc_nvme_io_cmd_sync: timeout waiting for CQE (opc=0x%02x)%s — controller quiesced\n",
+			  cmd->opc,
+			  interrupted ? " after recovery shutdown" : "");
 		mutex_unlock(&q->sync_lock);
 		return -ETIMEDOUT;
 	}

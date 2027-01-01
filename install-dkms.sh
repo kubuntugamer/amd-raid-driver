@@ -307,7 +307,18 @@ ROOT_ON_RCRAID=0
 if [ -n "${ROOT_SRC:-}" ] && [ -b "$ROOT_SRC" ]; then
     while read -r kname ktype; do
         [ "$ktype" = disk ] || continue
-        [ "$kname" = "rcraid0" ] && ROOT_ON_RCRAID=1
+        [ -n "$kname" ] || continue
+        case "$kname" in
+            rcraid*) ROOT_ON_RCRAID=1 ;;
+        esac
+        # Also match by the block driver name: the vendor driver may expose
+        # the array under a different disk name than this tree's rcraid0.
+        maj="$(cut -d: -f1 "/sys/block/$kname/dev" 2>/dev/null || true)"
+        if [ -n "$maj" ] && awk -v m="$maj" \
+            '$1 == m && $2 == "rcraid" { found = 1 } END { exit !found }' \
+            /proc/devices; then
+            ROOT_ON_RCRAID=1
+        fi
     done < <(lsblk -nrso KNAME,TYPE "$ROOT_SRC" 2>/dev/null || true)
 fi
 if [ "$ROOT_ON_RCRAID" = 1 ]; then
@@ -317,17 +328,18 @@ if [ "$ROOT_ON_RCRAID" = 1 ]; then
     ROOT_LEVEL="${ROOT_LEVEL^^}"
     if [ -z "$ROOT_LEVEL" ]; then
         cat >&2 <<'EOF'
-ERROR: / depends on /dev/rcraid0, but the RAID level cannot be read from
+ERROR: / depends on an rcraid volume, but the RAID level cannot be read from
        /sys/kernel/debug/rcraid/volume.  RAID 5 root is unsupported and the
        new driver could break its boot, so the upgrade is refused until the
        level is known.  Mount debugfs (mount -t debugfs none /sys/kernel/debug)
-       and retry.
+       and retry.  If the vendor driver is loaded and does not expose this
+       file, keep the current driver or move root off the array first.
 EOF
         exit 1
     fi
     if [ "$ROOT_LEVEL" = "RAID5" ]; then
         cat >&2 <<'EOF'
-ERROR: / depends on /dev/rcraid0, which is a RAID 5 volume.  RAID 5 root
+ERROR: / depends on an rcraid volume that is RAID 5.  RAID 5 root
        is unsupported: the new driver keeps a RAID 5 volume read-only until
        its parity-initialisation pass finishes, and the initramfs does not
        wait for that pass before remounting root, so the next boot can fail.

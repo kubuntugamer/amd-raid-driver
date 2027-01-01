@@ -33,8 +33,10 @@ sudo install -m 644 /boot/vmlinuz-$(uname -r) ~/vmlinuz
     --level raid5 --members 4 --size-mib 640 --parity-init
 ```
 
-Exit 0 iff the guest prints `RCRAID-TEST-PASS`. On failure the workdir
-(console log, images, initramfs) is kept and its path printed.
+Exit 0 only when the guest prints `RCRAID-TEST-PASS` and every applicable
+host-side check passes (for example, the on-disk parity check enabled by
+`--parity-init`). On failure the workdir (console log, images, initramfs) is
+kept and its path printed.
 
 ## How it works
 

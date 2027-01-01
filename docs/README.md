@@ -229,9 +229,10 @@ When it prints that **`/dev/rcraid0` is up**, it pauses and waits for you.
 Members are found by the RAIDCore metadata at LBA `0x5000`, so discovery
 uses the array exactly as the UEFI RAIDXpert2 utility left it and writes
 nothing to those disks. The level is whatever the firmware recorded,
-RAID 10/5/6 included. Loading RAID 5 with `parity_writes=1` starts a
-parity-initialisation pass that rewrites the parity member and leaves data
-chunks and firmware metadata unchanged. **The array has to exist before this
+RAID 10/5/6 included. Loading RAID 5 with `enable_writes=1 parity_writes=1`
+starts a parity-initialisation pass that rewrites the parity member and leaves
+data chunks and firmware metadata unchanged; `parity_writes=1` alone does not
+start it because writes are off by default. **The array has to exist before this
 script runs:** with no RAIDCore metadata on any disk there is nothing to
 install onto, and it stops and says so rather than writing anything. There
 are no disk or level menus and no install-time creation; the only userspace

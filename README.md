@@ -110,7 +110,7 @@ firmware-created parity array are still unvalidated.
 
 ## 🚀 Key Production Features
 
-*   **Arrays come from firmware; the driver assembles them.** Every level this driver supports — RAID 0, 1, 10, 5 and 6 — is created in the **UEFI RAIDXpert2 utility** before Linux is installed. Discovery reads the RAIDCore metadata at LBA `0x5000`, takes exactly the stamped disks as members, writes nothing to them, and takes the level and geometry from those records. Loading RAID 5 with `parity_writes=1` runs a parity-initialisation pass that rewrites the parity member and leaves data chunks and firmware metadata unchanged. A machine with no firmware array stops with a message saying so: there is **no interactive disk/level menu and no install-time array creation**, because the only userspace writer in this tree (`scripts/qemu-test/mkmeta.py`, RAID 0/1 only) stamps metadata over blank disks for the QEMU rig, where firmware records cannot be produced.
+*   **Arrays come from firmware; the driver assembles them.** Every level this driver supports — RAID 0, 1, 10, 5 and 6 — is created in the **UEFI RAIDXpert2 utility** before Linux is installed. Discovery reads the RAIDCore metadata at LBA `0x5000`, takes exactly the stamped disks as members, writes nothing to them, and takes the level and geometry from those records. Loading RAID 5 with `enable_writes=1 parity_writes=1` runs a parity-initialisation pass that rewrites the parity member and leaves data chunks and firmware metadata unchanged; `parity_writes=1` alone does not start it because writes are off by default. A machine with no firmware array stops with a message saying so: there is **no interactive disk/level menu and no install-time array creation**, because the only userspace writer in this tree (`scripts/qemu-test/mkmeta.py`, RAID 0/1 only) stamps metadata over blank disks for the QEMU rig, where firmware records cannot be produced.
 *   **Advanced Rootfs Probing:** Phase 2 avoids fragile, hardcoded partition name assumptions. It uses a read-only sandboxed mount-and-probe matrix to peak inside array partitions, locate the genuine system `/etc/os-release`, and seamlessly execute chroot boot configurations on any distribution setup.
 *   **Non-Blocking Asynchronous Completion Engine:** Parent-bio completion is parked on the `kamd_async_worker` kthread queue, so hardware completion contexts return immediately and never stall the block-layer queue; a separate `kamd_resync` thread owns long-running rebuilds. Over-reports from faulty member paths are absorbed by a bounded tombstone pool instead of being fatal.
 *   **Persistent Boot Locks:** Automated **DKMS (Dynamic Kernel Module Support)** registration ensures the module automatically re-compiles against any incoming system kernel updates, paired with initramfs hooks and fallback `efibootmgr` NVRAM UEFI string injection.
@@ -211,8 +211,9 @@ inventing one.
 3. It looks for the array **RAIDXpert2 created**: RAIDCore metadata at LBA
    `0x5000`. Exactly the disks carrying it become the members. Discovery
    writes nothing to them — level and geometry come from the firmware's own
-   records, RAID 10/5/6 included. Loading RAID 5 with `parity_writes=1` starts
-   a parity-initialisation pass that rewrites the parity member only; data
+   records, RAID 10/5/6 included. Loading RAID 5 with
+   `enable_writes=1 parity_writes=1` starts a parity-initialisation pass that
+   rewrites the parity member only; `parity_writes=1` alone does not start it; data
    chunks and firmware metadata are unchanged. No disk carries it? The script
    stops and tells you to create the array in the UEFI utility first; nothing
    has been written.
