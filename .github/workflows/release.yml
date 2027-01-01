@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Release package builder.
+#
+# Triggered by a v* tag (or manually with a tag).  It builds the slim release
+# package, verifies it compiles warning-clean in every supported system
+# (Fedora, Arch, Ubuntu 24.04 HWE, Ubuntu 26.04), and publishes the package
+# plus SHA256SUMS and its detached signature SHA256SUMS.asc as a GitHub
+# Release.  `rcraid-update` on a live install fetches that release package and
+# checks the signature against the public key inside the installed updater.
+#
+name: Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to publish as a GitHub release (for example v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Build the slim release tarball + checksum once; later jobs reuse it.
+  # ---------------------------------------------------------------------------
+  package:
+    name: build release package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0
+
+      - name: Create release package
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag_sha="$(git rev-parse -q --verify "refs/tags/$TAG^{commit}")" || {
+            echo "tag $TAG not found" >&2; exit 1;
+          }
+          head_sha="$(git rev-parse HEAD)"
+          if [ "$head_sha" != "$tag_sha" ]; then
+            echo "checked-out HEAD $head_sha does not match tag $TAG ($tag_sha)" >&2
+            exit 1
+          fi
+          scripts/make-release.sh "$TAG" dist
+          ls -l dist
+          tar -tzf "dist/rcraid-$TAG.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/
+
+  # ---------------------------------------------------------------------------
+  # Verify the release package builds in every supported system.  Publish
+  # only if all four pass.
+  # ---------------------------------------------------------------------------
+  verify:
+    name: verify (${{ matrix.name }})
+    needs: package
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: fedora
+            image: fedora:latest
+            deps: dnf -y install kernel-devel gcc make git findutils diffutils tar gzip
+          - name: arch
+            image: archlinux:latest
+            deps: pacman -Sy --noconfirm --needed base-devel linux-headers git tar gzip
+          - name: ubuntu-hwe
+            image: ubuntu:24.04
+            deps: >-
+              apt-get update &&
+              DEBIAN_FRONTEND=noninteractive apt-get install -y
+              build-essential linux-headers-generic-hwe-24.04 git tar gzip
+          - name: ubuntu-26.04
+            image: ubuntu:26.04
+            deps: >-
+              apt-get update &&
+              DEBIAN_FRONTEND=noninteractive apt-get install -y
+              build-essential linux-headers-generic git tar gzip
+    steps:
+      - name: Install toolchain + kernel headers
+        run: ${{ matrix.deps }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Extract release package and build
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tar -xzf "dist/rcraid-$TAG.tar.gz" -C .
+          cd "rcraid-$TAG"
+          KDIR=""
+          for cand in \
+            "$(ls -d /usr/lib/modules/*/build 2>/dev/null | sort -V | tail -1)" \
+            "$(ls -d /lib/modules/*/build      2>/dev/null | sort -V | tail -1)" \
+            "$(ls -d /usr/src/linux-headers-*-generic 2>/dev/null | sort -V | tail -1)" \
+            "$(ls -d /usr/src/linux-headers-*-amd64 2>/dev/null | sort -V | tail -1)" \
+            "$(ls -d /usr/src/kernels/*        2>/dev/null | sort -V | tail -1)"; do
+            if [ -d "$cand" ]; then KDIR="$cand"; break; fi
+          done
+          test -d "$KDIR" || { echo "no kernel build tree found" >&2; exit 1; }
+          echo "Building against: $KDIR"
+          build_rc=0
+          make KERNELDIR="$KDIR" > build.log 2>&1 || build_rc=$?
+          # Prefix every captured line so a compiler message starting with "::"
+          # cannot be read as a GitHub Actions workflow command.
+          sed 's/^/    /' build.log
+          if [ "$build_rc" -ne 0 ]; then
+            echo "::error::kernel build failed ($build_rc)"
+            exit "$build_rc"
+          fi
+          test -f rcraid.ko || { echo "rcraid.ko not produced" >&2; exit 1; }
+          if grep -E ': warning:' build.log \
+               | grep -v '\[-Wunused-parameter\]' \
+               | grep -E '(^|/)((src/)?(rc_|patch_)[a-z0-9_]+\.(c|h)|(raid6_evenodd|amd_raid_uapi)\.h):'; then
+            echo "::error::compiler warnings in driver sources" >&2
+            exit 1
+          fi
+          echo "Driver sources are warning-clean."
+
+  # ---------------------------------------------------------------------------
+  # Publish the release.  Re-running a tag updates the assets in place.
+  # ---------------------------------------------------------------------------
+  publish:
+    name: publish GitHub release
+    needs: verify
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: rcraid-release-${{ inputs.tag || github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Sign SHA256SUMS
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.RCRAID_RELEASE_GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.RCRAID_RELEASE_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
+            echo "::error::secret RCRAID_RELEASE_GPG_PRIVATE_KEY is not set" >&2
+            exit 1
+          fi
+          export GNUPGHOME="$(mktemp -d)"
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          gpg --batch --yes --pinentry-mode loopback \
+            --passphrase "$GPG_PASSPHRASE" \
+            --armor --detach-sign --output dist/SHA256SUMS.asc dist/SHA256SUMS
+          gpgconf --kill all || true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/rcraid-$TAG.tar.gz" dist/SHA256SUMS \
+              dist/SHA256SUMS.asc --clobber
+            if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = "true" ]; then
+              gh release edit "$TAG" --draft=false
+            fi
+          else
+            gh release create "$TAG" "dist/rcraid-$TAG.tar.gz" dist/SHA256SUMS \
+              dist/SHA256SUMS.asc --title "rcraid $TAG" --generate-notes
+          fi
