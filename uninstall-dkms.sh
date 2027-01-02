@@ -13,6 +13,11 @@ PKG_NAME="rcraid"
 
 [ "$(id -u)" -eq 0 ] || { echo "must be root" >&2; exit 1; }
 
+# Serialize with rcraid-update, which holds this lock from before it changes
+# installed state until after it writes the release record.
+exec 9>/run/rcraid-update.lock
+flock 9
+
 FORCE=0
 for arg in "$@"; do
     case "$arg" in
@@ -56,6 +61,11 @@ if grep -q '^rcraid ' /proc/modules; then
     }
 fi
 
+# Clear the installed-release record before removing DKMS versions, so a
+# partial removal cannot leave --check reporting the removed release.
+rm -f  /var/lib/rcraid/installed-release
+rmdir  /var/lib/rcraid 2>/dev/null || true
+
 # Remove EVERY registered rcraid version (the package version tracks the
 # driver version, so several may have accumulated across upgrades).
 while read -r ver; do
@@ -67,6 +77,7 @@ done < <(dkms status "$PKG_NAME" 2>/dev/null \
              | sed -n "s#^${PKG_NAME}[/,][ ]*\([^,/:]*\)[,/:].*#\1#p" | sort -u)
 
 rm -f  /usr/sbin/rcraid-bind
+rm -f  /usr/sbin/rcraid-update
 rm -f  /etc/udev/rules.d/50-rcraid.rules
 rm -f  /etc/udev/rules.d/61-rcraid-storage.rules
 rm -f  /etc/modprobe.d/rcraid.conf

@@ -34,6 +34,15 @@ DKMS_SRC="/usr/src/${PKG_NAME}-${PKG_VERSION}"
 
 [ "$(id -u)" -eq 0 ] || { echo "must be root" >&2; exit 1; }
 
+# Serialize with rcraid-update, which holds this lock from before it changes
+# installed state until after it writes the release record.
+exec 9>/run/rcraid-update.lock
+flock 9
+
+# This installs from a source checkout, not from a verified release.  Drop any
+# previous release record so rcraid-update --check does not claim the tree is
+# an already-installed release.
+
 # Tooling preflight — fail fast with an actionable message rather than later
 # with a silent "no devices found" or a confusing dkms error.
 for tool in lspci dkms udevadm modprobe; do
@@ -69,6 +78,9 @@ VENDOR_VERSIONS=()
 while read -r ver; do
     [ -n "$ver" ] || continue
     [ "$ver" = "$PKG_VERSION" ] && continue
+    # A version staged by this project (rcraid-update, live CD) is not AMD's
+    # driver; the retirement step below still removes it.
+    [ -f "/usr/src/${PKG_NAME}-${ver}/.rcraid_rev" ] && continue
     VENDOR_VERSIONS+=("$ver")
 done < <(dkms status "$PKG_NAME" 2>/dev/null \
              | sed -n "s#^${PKG_NAME}[/,][ ]*\([^,/:]*\)[,/:].*#\1#p" | sort -u)
@@ -349,6 +361,12 @@ echo
 # 3. Stage sources under /usr/src/<pkg>-<ver> and run dkms install.
 # ----------------------------------------------------------------------------
 
+# This installs from a source checkout, not from a verified release.  Drop any
+# previous release record now that the first replacement step starts, so a
+# later --check does not claim the tree is an already-installed release.
+rm -f /var/lib/rcraid/installed-release
+rmdir /var/lib/rcraid 2>/dev/null || true
+
 echo "==> staging sources at $DKMS_SRC"
 rm -rf "$DKMS_SRC"
 mkdir -p "$DKMS_SRC/src"
@@ -508,6 +526,9 @@ fi
 echo "==> installing /usr/sbin/rcraid-bind"
 install -m 0755 "$SRC_DIR/packaging/sbin/rcraid-bind" /usr/sbin/rcraid-bind
 
+echo "==> installing /usr/sbin/rcraid-update"
+install -m 0755 "$SRC_DIR/rcraid-update.sh" /usr/sbin/rcraid-update
+
 echo "==> rendering /etc/udev/rules.d/50-rcraid.rules"
 sed "s/@SUBSYSTEM_VENDOR@/$SUBSYSTEM_VENDOR/g" \
     "$SRC_DIR/packaging/udev/50-rcraid.rules.in" \
@@ -649,6 +670,8 @@ What's installed:
   Signing        ${SIGNING_SUMMARY}
 $([ ${#KERNELS_NO_HEADERS[@]} -gt 0 ] && echo "  WARNING        no driver built for: ${KERNELS_NO_HEADERS[*]}")
   Bind helper    /usr/sbin/rcraid-bind
+  Update helper  /usr/sbin/rcraid-update
+                 (fetches GitHub releases, builds/signs/installs for every kernel)
   udev rule      /etc/udev/rules.d/50-rcraid.rules
                  (binds only devices carrying RAIDCore metadata)
   udev rule      /etc/udev/rules.d/61-rcraid-storage.rules
@@ -701,5 +724,6 @@ To take effect WITHOUT rebooting (one-shot test):
       /usr/sbin/rcraid-bind \$bdf
   done
 
+To install a newer release later: sudo rcraid-update
 To remove: sudo ./uninstall-dkms.sh
 EOF
