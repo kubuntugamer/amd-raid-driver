@@ -301,7 +301,7 @@ detect_initramfs_generator() {
             echo "dracut"
             return 0
         fi
-        return 2
+        return 1
     fi
     if [ "$img_dracut" = 1 ] && [ "$img_tools" = 0 ]; then
         if [ "$have_dracut" = 1 ]; then
@@ -311,7 +311,7 @@ detect_initramfs_generator() {
             echo "initramfs-tools"
             return 0
         fi
-        return 2
+        return 1
     fi
     if [ "$img_tools" = 1 ] && [ "$img_dracut" = 1 ]; then
         if [ "$have_tools" = 1 ] && [ "$have_dracut" = 0 ]; then
@@ -332,7 +332,7 @@ detect_initramfs_generator() {
             echo "dracut"
             return 0
         fi
-        return 2
+        return 1
     fi
     if [ "$conf_dracut" = 1 ] && [ "$conf_tools" = 0 ]; then
         if [ "$have_dracut" = 1 ]; then
@@ -342,7 +342,7 @@ detect_initramfs_generator() {
             echo "initramfs-tools"
             return 0
         fi
-        return 2
+        return 1
     fi
     if [ "$conf_tools" = 1 ] && [ "$conf_dracut" = 1 ]; then
         if [ "$have_tools" = 1 ] && [ "$have_dracut" = 0 ]; then
@@ -1143,10 +1143,12 @@ restore_old_hook() {
         [ -n "$path" ] || continue
         case "$state" in
             F)
-                if [ -f "$bak" ]; then
+                if [ -f "$bak" ] || [ -L "$bak" ]; then
                     mkdir -p "${path%/*}" || fail=1
                     rm -f "$path" || fail=1
                     cp -a "$bak" "$path" || fail=1
+                else
+                    fail=1
                 fi
                 ;;
             A)
@@ -1665,6 +1667,19 @@ for kver in "${KERNELS[@]}"; do
 done
 if ! verify_signatures; then
     rollback_installation || true
+    exit 1
+fi
+
+# Retiring old versions can trigger a dracut rebuild of every image (Fedora
+# DKMS runs post_transaction dracut --regenerate-all).  Check the boot images
+# again so the recorded release is the one whose images passed the check.
+if ! RCRAID_INITRAMFS_GENERATOR="$INITRAMFS_GENERATOR" \
+        RCRAID_INITRAMFS_IMAGES="$IMAGES_ARG" \
+        RCRAID_UPDATED_KERNELS="${KERNELS[*]}" \
+        bash "$REL_DIR/scripts/verify-boot-safety.sh"; then
+    rollback_installation || true
+    echo "ERROR: boot-safety check failed after retiring old versions." >&2
+    echo "       Do not reboot; fix the kernels marked FAIL." >&2
     exit 1
 fi
 
